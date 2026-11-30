@@ -2341,11 +2341,18 @@ export function startAutoReply(opts: {
   // Sink for deferred stashes that will never get their ordinary turn — cap
   // evictions and turns that failed to spawn (#78). Same dead-letter file as
   // the verification rejects above: acked work always leaves a record.
-  onDeadLetter?: (records: DeadLetterRecord[]) => void;
+  onDeadLetter?: (records: DeadLetterRecord[]) => boolean | void;
   // #111 S2b-1: told (message id, coarse reason) when a message is dead-lettered
-  // or withheld, only after its disk record was written: a throwing dead-letter sink
-  // means no call. Nothing wires it yet: absent, it is never called and nothing is
-  // posted. Synchronous; a throw is swallowed and does not stop the rest of a batch.
+  // or withheld. A call means onDeadLetter returned exactly `true` for a batch that
+  // held this message. It is a record claim only: not proof that the relay acked
+  // the message, and not proof that no later generation will serve it. If a later
+  // slice adds an ACK statement, the strongest wording allowed is "the batch
+  // request that carried this id resolved".
+  // onDeadLetter and onDisposition must both be synchronous, must not throw and
+  // must not call stop(). A throw from onDisposition is swallowed, as today.
+  // Behaviour when a callback stops the loop is not promised.
+  // Nothing wires onDisposition. It must not feed a sender-visible write until
+  // the ACK question is settled.
   onDisposition?: (messageId: string, reason: DeadLetterReason) => void;
   // #5: peer wake strictness — see RequireSignedMode. Default "warn".
   requireSigned?: RequireSignedMode;
@@ -2424,14 +2431,16 @@ export function startAutoReply(opts: {
   ): void => {
     if (items.length === 0 || !opts.onDeadLetter) return;
     const at = new Date().toISOString();
+    let written: unknown;
     try {
-      opts.onDeadLetter(
+      written = opts.onDeadLetter(
         items.map((i) => ({ rejected_at: at, reason: i.reason, kind: "reload_handoff", key_id: i.keyId ?? null, message: recordable(i.message) }))
       );
     } catch (err) {
       quietly("warn", `[ekho-autoreply] reload hand-off record failed: ${describeError(err)}`);
       return; // no record was written: no disposition (#111 S2b-1)
     }
+    if (written !== true) return; // the sink did not confirm the record
     for (const i of items) noteDisposition(i.message, i.reason);
   };
 
@@ -2489,14 +2498,16 @@ export function startAutoReply(opts: {
   const deadLetterDeferred = (messages: InboxMessage[], reason: string): void => {
     if (messages.length === 0 || !opts.onDeadLetter) return;
     const at = new Date().toISOString();
+    let written: unknown;
     try {
-      opts.onDeadLetter(
+      written = opts.onDeadLetter(
         messages.map((m) => ({ rejected_at: at, reason, kind: "deferred", key_id: null, message: m }))
       );
     } catch (err) {
       quietly("warn", `[ekho-autoreply] deferred dead-letter sink failed (${reason}): ${describeError(err)}`);
       return; // no record was written: no disposition (#111 S2b-1)
     }
+    if (written !== true) return; // the sink did not confirm the record
     for (const m of messages) noteDisposition(m, reason);
   };
 

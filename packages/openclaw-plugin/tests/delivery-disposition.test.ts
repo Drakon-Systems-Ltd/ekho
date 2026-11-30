@@ -164,7 +164,7 @@ function run(client: any, extra: Record<string, unknown>) {
     pollIntervalMs: 5,
     peerEnabled: true,
     log: quiet as any,
-    onDeadLetter: (r: any) => records.push(...r),
+    onDeadLetter: (r: any) => { records.push(...r); return true; },
     onDisposition: (id: string, reason: string) => { seen.push([id, reason]); },
     ...extra
   } as any);
@@ -295,6 +295,46 @@ describe("startAutoReply onDisposition", () => {
     try {
       await waitFor(() => attempts > 0);
       await new Promise((r) => setTimeout(r, 40));
+    } finally {
+      await expect(stop()).resolves.toBeUndefined();
+    }
+    expect(seen).toEqual([]);
+  });
+
+  // Only a literal `true` from the sink is a record claim.
+  const unconfirmed: Array<[string, () => unknown]> = [
+    ["undefined", () => undefined],
+    ["false", () => false],
+    ["the number 1", () => 1],
+    ['the string "true"', () => "true"],
+    ["a resolved promise", () => Promise.resolve(true)]
+  ];
+
+  it.each(unconfirmed)("L9: a sink returning %s means no disposition on the deferred path", async (_name, result) => {
+    const msgs = Array.from({ length: DEFERRED_MESSAGES_PER_CONV + 1 }, (_, i) => peer(i, "c-same"));
+    const got: Array<Record<string, unknown>> = [];
+    const { seen, stop } = run(heldClient(msgs), {
+      onDeadLetter: (r: any) => { got.push(...r); return result(); }
+    });
+    try {
+      await waitFor(() => got.some((r) => r.reason === DEFERRED_OVERFLOW_REASON));
+    } finally {
+      await expect(stop()).resolves.toBeUndefined();
+    }
+    expect(seen).toEqual([]);
+  });
+
+  it.each(unconfirmed)("L10: a sink returning %s means no disposition on the hand-off path", async (_name, result) => {
+    const mine = entry(peer(13, "c13"), { owner: "own" });
+    const handoff = handoffWith([], [{ entry: mine, why: "overflow" }]);
+    const got: Array<Record<string, unknown>> = [];
+    const { seen, stop } = run(heldClient([]), {
+      reloadHandoff: handoff,
+      cacheContext: () => "own.gen1",
+      onDeadLetter: (r: any) => { got.push(...r); return result(); }
+    });
+    try {
+      await waitFor(() => got.length > 0);
     } finally {
       await expect(stop()).resolves.toBeUndefined();
     }
