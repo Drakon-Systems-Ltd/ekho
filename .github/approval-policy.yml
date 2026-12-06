@@ -239,7 +239,7 @@ classes:
       seats: [sol, opus]
       migration_gate: true
   - name: dependencies
-    purpose: "Dependency manifests and lockfiles only: one reviewer plus green CI. Major bumps stay FULL under the lane prompt."
+    purpose: "Dependency manifests and lockfiles only: Sol + Opus plus green CI (C4.1 two seats on every PR, Michael TG 11046/11052/11055, DECISIONS 2026-12-02 11:5xZ (c))."
     paths:
       - "**/package.json"
       - "**/package-lock.json"
@@ -251,17 +251,17 @@ classes:
       - "**/poetry.lock"
       - "**/uv.lock"
     require:
-      seats: [sol]
+      seats: [sol, opus]
   - name: docs
-    purpose: "Docs only: one reviewer plus green CI (where CI skips docs by path filter, no CI result is needed)."
+    purpose: "Docs only: Sol + Opus plus green CI (C4.1 two seats on every PR; where CI skips docs by path filter, no CI result is needed)."
     paths:
       - "docs/**"
       - "**/*.md"
       - "**/*.mdx"
     require:
-      any_seats: 1
+      seats: [sol, opus]
   - name: tests
-    purpose: "Tests only: one reviewer plus green CI."
+    purpose: "Tests only: Sol + Opus plus green CI (C4.1 two seats on every PR)."
     paths:
       - "**/test/**"
       - "**/tests/**"
@@ -275,9 +275,9 @@ classes:
       - "**/__fixtures__/**"
       - "**/e2e/**"
     require:
-      any_seats: 1
+      seats: [sol, opus]
   - name: default
-    purpose: "Everything else follows the existing lane rule. DECISIONS 2026-11-15 13:0xZ: Sol alone plus green CI clears a PR."
+    purpose: "Everything else: Sol + Opus plus green CI (C4.1 two seats on every PR, DECISIONS 2026-12-02 11:5xZ (c), superseding the 2026-11-15 Sol-alone rule)."
     paths: ["**"]
     require:
-      seats: [sol]
+      seats: [sol, opus]
