@@ -304,6 +304,15 @@ export interface ReloadHandoffDropped {
   why: "overflow" | "unclaimed_too_long";
 }
 
+/**
+ * What a deposit returns: the entries the bounds pushed out. When some stored
+ * or deposited values could not be read at all, `unreadable` also carries HOW
+ * MANY (#198-C): a number only, never the values. It is a non-enumerable
+ * property and is absent when the count is zero, so every list that carried no
+ * unreadable value is exactly the plain array it always was.
+ */
+export type ReloadHandoffDroppedList = ReloadHandoffDropped[] & { unreadable?: number };
+
 function handoffStore(): Map<string, ReloadHandoffEntry[]> {
   const r = registry();
   // Added after the first registry shape: an older copy may not have created it.
@@ -354,7 +363,7 @@ function pruneHandoffs(
   held: unknown,
   nowMs: number,
   added: ReloadHandoffEntry[] = []
-): { kept: ReloadHandoffEntry[]; dropped: ReloadHandoffDropped[] } {
+): { kept: ReloadHandoffEntry[]; dropped: ReloadHandoffDropped[]; unreadable: number } {
   let all: unknown[] = added;
   try {
     if (Array.isArray(held)) all = [...held, ...added];
@@ -363,12 +372,18 @@ function pruneHandoffs(
   }
   const kept: ReloadHandoffEntry[] = [];
   const dropped: ReloadHandoffDropped[] = [];
+  // Only a count: the values themselves are never kept or reported. A list
+  // that cannot be walked at all contributes nothing, as its size is unknown.
+  let unreadable = 0;
   for (let i = all.length - 1; i >= 0; i--) {
     // Not an entry at all, or one that cannot be read (another bundle version
     // wrote it): it can never be taken, and must not make every later take
-    // and deposit throw. It is dropped alone and is not reported.
+    // and deposit throw. It is dropped alone and only counted.
     const entry = readHandoffEntry(all[i]);
-    if (!entry) continue;
+    if (!entry) {
+      unreadable++;
+      continue;
+    }
     if (nowMs - entry.depositedAtMs > RELOAD_HANDOFF_MAX_AGE_MS) dropped.push({ entry, why: "unclaimed_too_long" });
     else kept.push(entry);
   }
@@ -377,7 +392,7 @@ function pruneHandoffs(
     const oldest = kept.shift();
     if (oldest) dropped.push({ entry: oldest, why: "overflow" });
   }
-  return { kept, dropped };
+  return { kept, dropped, unreadable };
 }
 
 /**
@@ -386,15 +401,21 @@ function pruneHandoffs(
  * argument; anything else is the caller's error, and the stopping loop
  * (autoreply.ts depositHandoff) catches it. Returns what the bounds pushed
  * out, which the caller reports: entries past the age bound (newest first),
- * then entries past the per-agent cap (oldest first).
+ * then entries past the per-agent cap (oldest first). If any deposited or
+ * stored value could not be read, the returned list also carries `unreadable`,
+ * their count (see ReloadHandoffDroppedList).
  */
-export function depositReloadHandoff(entries: ReloadHandoffEntry[], nowMs = Date.now()): ReloadHandoffDropped[] {
+export function depositReloadHandoff(entries: ReloadHandoffEntry[], nowMs = Date.now()): ReloadHandoffDroppedList {
   const store = handoffStore();
-  const dropped: ReloadHandoffDropped[] = [];
+  const dropped: ReloadHandoffDroppedList = [];
+  let unreadable = 0;
   const added = new Map<string, ReloadHandoffEntry[]>();
   for (const raw of entries) {
     const e = readHandoffEntry(raw);
-    if (!e) continue;
+    if (!e) {
+      unreadable++;
+      continue;
+    }
     const list = added.get(e.agentId) ?? [];
     list.push(e);
     added.set(e.agentId, list);
@@ -402,9 +423,11 @@ export function depositReloadHandoff(entries: ReloadHandoffEntry[], nowMs = Date
   for (const [agentId, list] of added) {
     const pruned = pruneHandoffs(store.get(agentId), nowMs, list);
     dropped.push(...pruned.dropped);
+    unreadable += pruned.unreadable;
     if (pruned.kept.length > 0) store.set(agentId, pruned.kept);
     else store.delete(agentId);
   }
+  if (unreadable > 0) Object.defineProperty(dropped, "unreadable", { value: unreadable, enumerable: false });
   return dropped;
 }
 
@@ -423,12 +446,12 @@ export function takeReloadHandoff(
   takerGeneration: number,
   takerEpoch: number,
   nowMs = Date.now()
-): { taken: ReloadHandoffEntry[]; dropped: ReloadHandoffDropped[] } {
+): { taken: ReloadHandoffEntry[]; dropped: ReloadHandoffDropped[]; unreadable?: number } {
   const r = registry();
   if (!agentId || !owner) return { taken: [], dropped: [] };
   if (r.byAgent.get(agentId)?.generation !== takerGeneration) return { taken: [], dropped: [] };
   const store = handoffStore();
-  const { kept, dropped } = pruneHandoffs(store.get(agentId), nowMs);
+  const { kept, dropped, unreadable } = pruneHandoffs(store.get(agentId), nowMs);
   const taken: ReloadHandoffEntry[] = [];
   const left: ReloadHandoffEntry[] = [];
   // `kept` holds only plain copies the prune just made: these reads cannot throw.
@@ -441,7 +464,8 @@ export function takeReloadHandoff(
   }
   if (left.length > 0) store.set(agentId, left);
   else store.delete(agentId);
-  return { taken, dropped };
+  // `unreadable` is present only when non-zero, so a take that met none is the same object as before.
+  return unreadable > 0 ? { taken, dropped, unreadable } : { taken, dropped };
 }
 
 // ---- Served ledger (#111) ----------------------------------------------------
