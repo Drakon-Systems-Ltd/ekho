@@ -352,7 +352,7 @@ Changing the plugin config, even removing a single key, makes OpenClaw replace
 the whole plugin with a new copy in the same gateway process. That is how
 OpenClaw handles it (see the comments at `src/index.ts` about `gateway_stop` and
 `onDispose`). It has not been checked against OpenClaw's own source here. Since
-the unreleased change for #111, a stopping copy also leaves those messages in
+0.9.0 (#111), a stopping copy also leaves those messages in
 memory for the next copy of the same agent in the **same process**. The new copy
 re-admits each one on its own terms:
 

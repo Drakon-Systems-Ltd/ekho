@@ -634,21 +634,34 @@ def test_interrupted_first_enrolment_needs_operator_opt_in_on_restart(
         def close(self):
             pass
 
-    saved = {}
+    enroll_calls = []
 
-    def fake_enroll_or_load(config, config_dir):
-        # Enrolment persists the credentials before the identity bootstrap runs.
-        saved.setdefault(
-            "creds", AgentCredentials(agent_id="agt", secret="s", relay_base_url="http://r")
-        )
-        return saved["creds"]
+    class _FakeEnrollResponse:
+        operator_keys = None
+
+        def to_credentials(self):
+            return AgentCredentials(agent_id="agt", secret="s", relay_base_url="http://r")
+
+    class _FakeEnrollClient:
+        def __init__(self, _bootstrap):
+            pass
+
+        def enroll(self, body):
+            enroll_calls.append(body)
+            return _FakeEnrollResponse()
+
+    real_enroll_or_load = creds_mod.enroll_or_load
+
+    def enroll_or_load_with_fake_relay(config, config_dir):
+        # The real enrol/load path, so credentials.json is really written to and
+        # read back from tmp_path; only the relay's /v1/enroll call is faked.
+        return real_enroll_or_load(config, config_dir, client_factory=_FakeEnrollClient)
 
     monkeypatch.setattr(connection, "EkhoAgentClient", _FakeSdkClient)
-    monkeypatch.setattr(connection, "load_credentials", lambda _dir: saved.get("creds"))
-    monkeypatch.setattr(connection, "enroll_or_load", fake_enroll_or_load)
+    monkeypatch.setattr(connection, "enroll_or_load", enroll_or_load_with_fake_relay)
     monkeypatch.setattr(creds_mod, "_last_enroll_operator_keys", None)
     monkeypatch.delenv(ALLOW_NEW_IDENTITY_ENV, raising=False)
-    config = EkhoConfig(relay_url="http://r", fleet_id="flt")
+    config = EkhoConfig(relay_url="http://r", fleet_id="flt", enrollment_token="ent_x.tok_y")
 
     def restart():
         monkeypatch.setattr(connection, "_connection", None)
@@ -676,7 +689,10 @@ def test_interrupted_first_enrolment_needs_operator_opt_in_on_restart(
     with caplog.at_level("WARNING", logger="ekho_hermes.connection"):
         conn = connection.ensure_connected(config, config_dir=str(tmp_path), start_heartbeat=False)
     assert conn is not None
-    assert "creds" in saved
+    assert len(enroll_calls) == 1
+    # The relay credentials survived the interrupted identity save on disk.
+    assert (tmp_path / "credentials.json").exists()
+    assert creds_mod.load_credentials(str(tmp_path)).agent_id == "agt"
     assert not (tmp_path / "identity.json").exists()
     assert conn.client.registered == []
     assert any("identity bootstrap failed" in r.getMessage() for r in caplog.records)
@@ -691,6 +707,8 @@ def test_interrupted_first_enrolment_needs_operator_opt_in_on_restart(
                 config, config_dir=str(tmp_path), start_heartbeat=False
             )
         assert conn is not None
+        # Restart reused the saved credentials: no second enrolment.
+        assert len(enroll_calls) == 1
         assert not (tmp_path / "identity.json").exists()
         assert conn.client.registered == []
         assert any("identity unavailable" in r.getMessage() for r in caplog.records)
@@ -703,6 +721,7 @@ def test_interrupted_first_enrolment_needs_operator_opt_in_on_restart(
         restart()
         monkeypatch.setenv(ALLOW_NEW_IDENTITY_ENV, "1")
         conn = connection.ensure_connected(config, config_dir=str(tmp_path), start_heartbeat=False)
+        assert len(enroll_calls) == 1
         assert (tmp_path / "identity.json").exists()
         assert len(conn.client.registered) == 1
         captured = start_autoreply(conn)
