@@ -2371,8 +2371,8 @@ export function startAutoReply(opts: {
   // successor refuse an old producer's late deposit of work a newer
   // generation already served. Without them the loop's own seen set is used.
   reloadHandoff?: {
-    deposit: (owner: string, entries: ReloadHandoffDeposit[]) => ReloadHandoffDropped[] | void;
-    take: (owner: string) => { taken: ReloadHandoffEntry[]; dropped: ReloadHandoffDropped[] };
+    deposit: (owner: string, entries: ReloadHandoffDeposit[]) => (ReloadHandoffDropped[] & { unreadable?: number }) | void;
+    take: (owner: string) => { taken: ReloadHandoffEntry[]; dropped: ReloadHandoffDropped[]; unreadable?: number };
     noteServed?: (owner: string, served: { keys: string[]; nonces: string[] }) => void;
     servedBy?: (owner: string, kind: "key" | "nonce", value: string) => number | undefined;
     // The newest loop whose served record the ledger's bounds have dropped.
@@ -2447,14 +2447,24 @@ export function startAutoReply(opts: {
   // Entries the hand-off bounds pushed out. Ours (same owner) get a record and
   // a WARNING; another connection domain's are only counted — their messages
   // are not this loop's to write into its state directory.
-  const reportHandoffDrops = (dropped: ReloadHandoffDropped[] | void, owner: string): void => {
-    if (!dropped || dropped.length === 0) return;
-    const mine = dropped.filter((d) => d.entry.owner === owner);
+  const reportHandoffDrops = (dropped: ReloadHandoffDropped[] | void, owner: string, unreadableCount?: unknown): void => {
+    // #198-C: how many held values could not be read at all. A count only (no
+    // id, no content): they cannot be recorded or given a disposition.
+    const unreadable =
+      typeof unreadableCount === "number" && Number.isInteger(unreadableCount) && unreadableCount > 0 ? unreadableCount : 0;
+    const list = dropped ?? [];
+    if (list.length === 0 && unreadable === 0) return;
+    const mine = list.filter((d) => d.entry.owner === owner);
     recordHandoff(mine.map((d) => ({ message: d.entry.message, reason: `${RELOAD_WITHHELD_PREFIX}handoff_${d.why}` })));
+    const unreadableNote = unreadable > 0 ? `; ${unreadable} unreadable hand-off entr${unreadable === 1 ? "y" : "ies"} discarded` : "";
+    if (list.length === 0) {
+      quietly("warn", `[ekho-autoreply] reload hand-off discarded ${unreadable} unreadable entr${unreadable === 1 ? "y" : "ies"}`);
+      return;
+    }
     quietly(
       "warn",
-      `[ekho-autoreply] reload hand-off dropped ${dropped.length} unclaimed msg(s) at its bounds ` +
-        `(${dropped.map((d) => `${idOf(d.entry.message)}:${d.why}`).join(", ")}); they will get no turn`
+      `[ekho-autoreply] reload hand-off dropped ${list.length} unclaimed msg(s) at its bounds ` +
+        `(${list.map((d) => `${idOf(d.entry.message)}:${d.why}`).join(", ")}); they will get no turn${unreadableNote}`
     );
   };
 
@@ -2484,7 +2494,8 @@ export function startAutoReply(opts: {
       if (entries.length === 0 || !opts.reloadHandoff) return;
       const owner = handoffOwner();
       if (!owner) return;
-      reportHandoffDrops(opts.reloadHandoff.deposit(owner, entries), owner);
+      const dropped = opts.reloadHandoff.deposit(owner, entries);
+      reportHandoffDrops(dropped, owner, dropped ? dropped.unreadable : undefined);
     } catch (err) {
       quietly("warn", `[ekho-autoreply] reload hand-off deposit failed: ${describeError(err)}`);
     }
@@ -2651,14 +2662,14 @@ export function startAutoReply(opts: {
     if (!handoff) return;
     const owner = handoffOwner();
     if (!owner) return;
-    let got: { taken: ReloadHandoffEntry[]; dropped: ReloadHandoffDropped[] };
+    let got: { taken: ReloadHandoffEntry[]; dropped: ReloadHandoffDropped[]; unreadable?: number };
     try {
       got = handoff.take(owner);
     } catch (err) {
       log?.warn?.(`[ekho-autoreply] reload hand-off take failed: ${describeError(err)}`);
       return;
     }
-    reportHandoffDrops(got?.dropped, owner);
+    reportHandoffDrops(got?.dropped, owner, got?.unreadable);
     const taken: unknown[] = Array.isArray(got?.taken) ? got.taken : [];
     if (taken.length === 0) return;
     const nowMs = Date.now();

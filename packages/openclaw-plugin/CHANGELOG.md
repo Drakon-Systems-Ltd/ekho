@@ -4,6 +4,9 @@ All notable changes to Ekho are documented here.
 
 ## [Unreleased]
 
+### Added
+- **OpenClaw: the reload hand-off warning counts unreadable hand-off entries (part of #198).** A held hand-off value that cannot be read at all (not an entry, or one whose read throws) was dropped silently; it is now also counted, and the existing `reload hand-off dropped` warning, or a short `reload hand-off discarded N unreadable entries` line when nothing else was dropped, carries that number. The count only: no entry content or message id is logged, no dead-letter record or disposition is created, and admission, the served ledger, the take and forget rules are unchanged. A hand-off with no unreadable value logs exactly what it did before.
+
 ### Fixed
 - **OpenClaw: a served ledger dropped whole is folded one record at a time (part of #198, follow-up to #192).** When the per-process bound drops a connection's whole served ledger, a record, a dropped-evidence mark or a collection in it that cannot be read now counts as lost evidence for its own kind (message keys or signature nonces), and the rest of the ledger is still folded; before, the fold stopped at the first unreadable record. A ledger in which every read succeeds folds exactly as before. The lost-evidence floor is process-wide and lasts until the gateway process restarts: until then, on every connection, handed-off messages are withheld and recorded (`reload_withheld:served_evidence_lost`), not given a turn; lost key evidence withholds every hand-off, lost nonce evidence the signed ones. No relay, SDK or wire change.
 
