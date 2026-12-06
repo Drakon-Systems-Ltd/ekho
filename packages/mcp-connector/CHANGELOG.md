@@ -4,15 +4,15 @@ All notable changes to the Ekho MCP connector are documented here. Versions are 
 
 ## [Unreleased]
 
-### Fixed
-- **Paused state no longer latches (#208).** The connector now derives its local paused state from the relay's full controls snapshot on every poll, so it recovers by itself after a heartbeat auto-unquarantine and a pause issued within an hour of a resume is honoured. A failed poll, a malformed controls field, or any malformed control entry (validated for the whole snapshot before the mirror changes) keeps the previous state, and the message batch is still processed and acknowledged. The relay still enforces pause and quarantine; this only corrects the connector's local mirror.
+## [0.9.0] - 2026-12-06
 
-## [0.9.0] - 2026-11-21
-
-Version kept in step with the relay: 0.9.0 carries security fixes in the relay and the Hermes plugin, and relay delivery phase reporting (#155 slice, PR #176). Upgrade the relay to apply migration 026 and the later migrations 027, 028 and 029. This release adds version reporting (#97); see Added below. Full project changelog: <https://github.com/Drakon-Systems-Ltd/ekho/blob/main/CHANGELOG.md>.
+Version kept in step with the relay: 0.9.0 carries security fixes in the relay and the Hermes plugin, and relay delivery phase reporting (#155 slice, PR #176). Upgrade the relay to apply migration 026 and the later migrations 027, 028 and 029. This release adds version reporting (#97) and fixes paused-state recovery (#208). Full project changelog: <https://github.com/Drakon-Systems-Ltd/ekho/blob/main/CHANGELOG.md>.
 
 ### Added
 - **Version reporting (#97).** Each heartbeat names the connector (`adapter: "mcp-connector"`), its own package version, the SDK version, Node's version and a per-process instance id, shown on the agent card in the operator console.
+
+### Fixed
+- **Paused state no longer latches (#208).** The connector now derives its local paused state from the relay's full controls snapshot on every poll, so it recovers by itself after a heartbeat auto-unquarantine and a pause issued within an hour of a resume is honoured. A failed inbox request keeps the previous paused state and returns without processing or acknowledging a batch. If a returned batch has malformed controls, the mirror keeps its previous state, but the connector still processes the batch and attempts to acknowledge any messages. The relay still enforces pause and quarantine; this only corrects the connector's local mirror.
 
 ## [0.8.0] - 2026-11-10
 
