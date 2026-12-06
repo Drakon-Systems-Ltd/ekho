@@ -6,7 +6,9 @@ All notable changes to Ekho are documented here.
 
 ## [0.9.0] - 2026-12-06
 
-Relay, Hermes plugin, Node SDK, OpenClaw plugin and MCP connector update: security fixes, relay delivery phase reporting (#155 slice, PR #176) and the other changes listed below. Upgrade the relay to apply migrations `026_delivery_phase_reports.sql`, `027_phase_clamp_flags_and_counters.sql`, `028_agent_reported_identity.sql` and `029_events_conversation_indexes.sql`, and update the Hermes plugin. The Node SDK, OpenClaw plugin and MCP connector carry changes in this release (heartbeat identity (#97) in all three; an abortable inbox poll in the SDK and a stopped loop cancelling its poll, reload hand-off work, attachment failure reporting and heartbeat turn state in the OpenClaw plugin). The Hermes plugin is distributed from this repository and keeps its own version number.
+Relay, Hermes plugin, Node SDK, OpenClaw plugin and MCP connector update: security fixes, relay delivery phase reporting (#155 slice, PR #176) and the other changes listed below. Upgrade the relay to apply migrations `026_delivery_phase_reports.sql`, `027_phase_clamp_flags_and_counters.sql`, `028_agent_reported_identity.sql` and `029_events_conversation_indexes.sql`, and update the Hermes plugin. The Node SDK, OpenClaw plugin and MCP connector carry changes in this release (heartbeat identity (#97) in all three; delivery phase reporting and an abortable inbox poll in the SDK and a stopped loop cancelling its poll, reload hand-off work, attachment failure reporting and heartbeat turn state in the OpenClaw plugin). The Hermes plugin is distributed from this repository and keeps its own version number.
+
+For pre-provisioned first starts or restarts after interrupted enrollment, see [Hermes first-start and recovery](packages/hermes-plugin/README.md#configure). Restore the existing agent identity from backup if available; relay credentials alone do not enable auto-reply.
 
 ### Security
 - **Security fixes.** Security fixes in the relay (including its bundled ShieldCortex bridge) and in the Hermes plugin are included in this release.

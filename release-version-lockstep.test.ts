@@ -146,7 +146,8 @@ describe("release version lockstep", () => {
     const intro = readme.split("## How it works")[0];
     expect(intro).toContain("Upgrade the relay to apply migrations 026 to 029.");
     expect(intro).not.toMatch(/have no code changes in this release/);
-    expect(intro).toContain("Adapters do not send these reports in this release");
+    expect(intro).toContain("No bundled adapter sends these reports in this release");
+    expect(intro).toContain("Node SDK callers can submit them");
     expect(intro).toContain("they do not establish that a delivery was answered");
     expect(intro).not.toMatch(/(?:closes|fixes|resolves|completes) #155/i);
   });
@@ -161,6 +162,7 @@ describe("release version lockstep", () => {
       expect(found, `${rel} [${expected}] section`).toBeTruthy();
       return found!;
     };
+    const rootHeading = section("CHANGELOG.md").split("\n", 1)[0];
     const unpublishedLanguage = /not yet published|release candidate|is a candidate|is released|now (?:live|available) on npm/i;
 
     // The SDK, OpenClaw plugin and MCP connector each changed in this release;
@@ -173,6 +175,7 @@ describe("release version lockstep", () => {
     };
     for (const rel of ["packages/sdk/CHANGELOG.md", "packages/openclaw-plugin/CHANGELOG.md", "packages/mcp-connector/CHANGELOG.md"]) {
       const text = section(rel);
+      expect(text.split("\n", 1)[0], rel).toBe(rootHeading);
       expect(text, rel).toMatch(/^[^\n]*\n\nVersion kept in step with the relay: /);
       expect(text, rel).not.toMatch(/No (?:SDK|OpenClaw plugin|MCP connector) changes\.|update is required/);
       expect(text, rel).toContain(carries[rel]);
