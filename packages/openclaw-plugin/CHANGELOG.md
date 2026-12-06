@@ -4,6 +4,9 @@ All notable changes to Ekho are documented here.
 
 ## [Unreleased]
 
+### Added
+- **OpenClaw: the reload hand-off warning counts unreadable hand-off entries (part of #198).** A held hand-off value that cannot be read at all (not an entry, or one whose read throws) was dropped silently; it is now also counted, and the existing `reload hand-off dropped` warning, or a short `reload hand-off discarded N unreadable entries` line when nothing else was dropped, carries that number. The count only: no entry content or message id is logged, no dead-letter record or disposition is created, and admission, the served ledger, the take and forget rules are unchanged. A hand-off with no unreadable value logs exactly what it did before.
+
 ## [0.9.0] - 2026-12-06
 
 Version kept in step with the relay: 0.9.0 carries security fixes in the relay and the Hermes plugin, and relay delivery phase reporting (#155 slice, PR #176). Upgrade the relay to apply migration 026 and the later migrations 027, 028 and 029. The plugin does not send delivery phase reports in this release. This release adds version reporting (#97), heartbeat turn state (part of #155), reload hand-off work (#111, #192), a stopped loop cancelling its inbox poll (part of #164), attachment failure reporting (#114), plugin-entry tool registration (#219) and a `stop()` that always settles (#222); see Added and Fixed below. Full project changelog: <https://github.com/Drakon-Systems-Ltd/ekho/blob/main/CHANGELOG.md>.
