@@ -217,9 +217,16 @@ describe("autoreply: the existing hand-off warning carries the count", () => {
 
   it("W4: a count that is not a positive whole number is ignored: no warning at all", async () => {
     for (const bad of [0, -3, 1.5, Number.NaN, "5", null, {}]) {
-      const { warns, stop } = run(takeOnce({ taken: [], dropped: [], unreadable: bad }));
-      await new Promise((r) => setTimeout(r, 60));
-      await stop();
+      let taken = 0;
+      const base = takeOnce({ taken: [], dropped: [], unreadable: bad });
+      const handoff = { ...base, take: (...a: unknown[]) => { taken++; return (base.take as any)(...a); } };
+      const { warns, stop } = run(handoff);
+      try {
+        await waitFor(() => taken > 0); // the fixture was consumed, not merely elapsed time
+        await new Promise((r) => setTimeout(r, 20)); // let the tick finish reporting
+      } finally {
+        await stop();
+      }
       expect(warns.filter((w) => w.includes("hand-off")), String(bad)).toEqual([]);
     }
   });
@@ -230,9 +237,44 @@ describe("autoreply: the existing hand-off warning carries the count", () => {
     Object.defineProperty(list, "unreadable", { value: 3, enumerable: false });
     const handoff = { ...takeOnce({ taken: [], dropped: [] }), deposit: () => list };
     const { warns, records, stop } = run(handoff, msgs);
-    await waitFor(() => records.some((r) => r.reason === "deferred_overflow_per_conv"));
-    await stop();
+    try {
+      await waitFor(() => records.some((r) => r.reason === "deferred_overflow_per_conv"));
+    } finally {
+      await stop();
+    }
     expect(warns).toContain("[ekho-autoreply] reload hand-off discarded 3 unreadable entries");
     expect(warns.join("\n")).not.toContain(SECRET);
+  });
+  it("W6: a take whose optional unreadable getter throws still reports its bounds drop; the tick does not fail", async () => {
+    const mine = aEntry(peer(3, "c3"));
+    const result: Record<string, unknown> = { taken: [], dropped: [{ entry: mine, why: "overflow" }] };
+    Object.defineProperty(result, "unreadable", { enumerable: true, get() { throw new Error("poisoned unreadable"); } });
+    const { warns, seen, stop } = run(takeOnce(result));
+    try {
+      await waitFor(() => warns.some((w) => w.includes("dropped")));
+    } finally {
+      await stop();
+    }
+    expect(warns.find((w) => w.includes("dropped"))).toBe(
+      "[ekho-autoreply] reload hand-off dropped 1 unclaimed msg(s) at its bounds (m3:overflow); they will get no turn"
+    );
+    expect(seen).toEqual([["m3", "handoff_unclaimed"]]);
+    expect(warns.filter((w) => w.includes("tick failed") || w.includes("poisoned"))).toEqual([]);
+  });
+
+  it("W7: a deposit result whose unreadable getter throws is still reported as a bounds drop, not a deposit failure", async () => {
+    const msgs = Array.from({ length: DEFERRED_MESSAGES_PER_CONV + 1 }, (_, i) => peer(i, "c-same"));
+    const list: any = [{ entry: aEntry(peer(9, "c9")), why: "overflow" }];
+    Object.defineProperty(list, "unreadable", { enumerable: false, get() { throw new Error("poisoned unreadable"); } });
+    const handoff = { ...takeOnce({ taken: [], dropped: [] }), deposit: () => list };
+    const { warns, seen, records, stop } = run(handoff, msgs);
+    try {
+      await waitFor(() => records.some((r) => r.reason === "deferred_overflow_per_conv"));
+    } finally {
+      await stop();
+    }
+    expect(warns.some((w) => w.includes("dropped 1 unclaimed msg(s) at its bounds (m9:overflow)"))).toBe(true);
+    expect(warns.filter((w) => w.includes("deposit failed") || w.includes("poisoned"))).toEqual([]);
+    expect(seen).toContainEqual(["m9", "handoff_unclaimed"]);
   });
 });

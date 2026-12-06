@@ -2447,6 +2447,16 @@ export function startAutoReply(opts: {
   // Entries the hand-off bounds pushed out. Ours (same owner) get a record and
   // a WARNING; another connection domain's are only counted — their messages
   // are not this loop's to write into its state directory.
+  // Diagnostic metadata only: a getter that throws reads as zero, so it can
+  // neither abort admission after a take emptied the store nor skip the
+  // ordinary bounds-drop report.
+  const readUnreadable = (from: unknown): unknown => {
+    try {
+      return (from as { unreadable?: unknown } | null | undefined)?.unreadable;
+    } catch {
+      return 0;
+    }
+  };
   const reportHandoffDrops = (dropped: ReloadHandoffDropped[] | void, owner: string, unreadableCount?: unknown): void => {
     // #198-C: how many held values could not be read at all. A count only (no
     // id, no content): they cannot be recorded or given a disposition.
@@ -2495,7 +2505,7 @@ export function startAutoReply(opts: {
       const owner = handoffOwner();
       if (!owner) return;
       const dropped = opts.reloadHandoff.deposit(owner, entries);
-      reportHandoffDrops(dropped, owner, dropped ? dropped.unreadable : undefined);
+      reportHandoffDrops(dropped, owner, readUnreadable(dropped));
     } catch (err) {
       quietly("warn", `[ekho-autoreply] reload hand-off deposit failed: ${describeError(err)}`);
     }
@@ -2669,7 +2679,7 @@ export function startAutoReply(opts: {
       log?.warn?.(`[ekho-autoreply] reload hand-off take failed: ${describeError(err)}`);
       return;
     }
-    reportHandoffDrops(got?.dropped, owner, got?.unreadable);
+    reportHandoffDrops(got?.dropped, owner, readUnreadable(got));
     const taken: unknown[] = Array.isArray(got?.taken) ? got.taken : [];
     if (taken.length === 0) return;
     const nowMs = Date.now();
