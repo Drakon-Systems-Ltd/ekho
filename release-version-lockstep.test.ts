@@ -121,7 +121,7 @@ describe("release version lockstep", () => {
     expect(changelog).toContain("`028_agent_reported_identity.sql`");
     expect(changelog).toContain("`029_events_conversation_indexes.sql`");
     expect(changelog).toContain("`GET /v1/messages/{id}/status`");
-    expect(changelog).toContain("do not send phase reports in this release");
+    expect(changelog).toContain("SDK callers can post delivery phase reports, but no bundled adapter sends them.");
     expect(changelog).toContain("The reply-latency issue (#155) remains open.");
     expect(changelog).toContain("it does not establish that the output answered the delivery");
     expect(changelog).toContain("still means received, not answered");
