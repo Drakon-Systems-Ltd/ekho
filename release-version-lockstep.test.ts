@@ -121,7 +121,7 @@ describe("release version lockstep", () => {
     expect(changelog).toContain("`028_agent_reported_identity.sql`");
     expect(changelog).toContain("`029_events_conversation_indexes.sql`");
     expect(changelog).toContain("`GET /v1/messages/{id}/status`");
-    expect(changelog).toContain("do not send phase reports in this release");
+    expect(changelog).toContain("SDK callers can post delivery phase reports, but no bundled adapter sends them.");
     expect(changelog).toContain("The reply-latency issue (#155) remains open.");
     expect(changelog).toContain("it does not establish that the output answered the delivery");
     expect(changelog).toContain("still means received, not answered");
@@ -146,7 +146,8 @@ describe("release version lockstep", () => {
     const intro = readme.split("## How it works")[0];
     expect(intro).toContain("Upgrade the relay to apply migrations 026 to 029.");
     expect(intro).not.toMatch(/have no code changes in this release/);
-    expect(intro).toContain("Adapters do not send these reports in this release");
+    expect(intro).toContain("No bundled adapter sends these reports in this release");
+    expect(intro).toContain("Node SDK callers can submit them");
     expect(intro).toContain("they do not establish that a delivery was answered");
     expect(intro).not.toMatch(/(?:closes|fixes|resolves|completes) #155/i);
   });
@@ -161,6 +162,7 @@ describe("release version lockstep", () => {
       expect(found, `${rel} [${expected}] section`).toBeTruthy();
       return found!;
     };
+    const rootHeading = section("CHANGELOG.md").split("\n", 1)[0];
     const unpublishedLanguage = /not yet published|release candidate|is a candidate|is released|now (?:live|available) on npm/i;
 
     // The SDK, OpenClaw plugin and MCP connector each changed in this release;
@@ -173,6 +175,7 @@ describe("release version lockstep", () => {
     };
     for (const rel of ["packages/sdk/CHANGELOG.md", "packages/openclaw-plugin/CHANGELOG.md", "packages/mcp-connector/CHANGELOG.md"]) {
       const text = section(rel);
+      expect(text.split("\n", 1)[0], rel).toBe(rootHeading);
       expect(text, rel).toMatch(/^[^\n]*\n\nVersion kept in step with the relay: /);
       expect(text, rel).not.toMatch(/No (?:SDK|OpenClaw plugin|MCP connector) changes\.|update is required/);
       expect(text, rel).toContain(carries[rel]);
@@ -182,7 +185,7 @@ describe("release version lockstep", () => {
       expect(text, rel).not.toMatch(/(?:closes|fixes|resolves|completes) #155/i);
       expect(text, rel).not.toMatch(unpublishedLanguage);
     }
-    expect(section("packages/sdk/CHANGELOG.md")).toContain("The SDK has no method for `POST /v1/delivery-phases` in this release.");
+    expect(section("packages/sdk/CHANGELOG.md")).toContain("`EkhoAgentClient.reportDeliveryPhases` posts delivery phase reports to `POST /v1/delivery-phases`");
     expect(section("packages/openclaw-plugin/CHANGELOG.md")).toContain(
       "The plugin does not send delivery phase reports in this release."
     );
