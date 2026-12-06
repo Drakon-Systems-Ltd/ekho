@@ -4,7 +4,7 @@ All notable changes to Ekho are documented here.
 
 ## [Unreleased]
 
-## [0.9.0] - 2026-12-05
+## [0.9.0] - 2026-12-06
 
 Version kept in step with the relay: 0.9.0 carries security fixes in the relay and the Hermes plugin, and relay delivery phase reporting (#155 slice, PR #176). Upgrade the relay to apply migration 026 and the later migrations 027, 028 and 029. This release adds heartbeat identity (#97) and an abortable inbox poll (part of #164); see Added below. Full project changelog: <https://github.com/Drakon-Systems-Ltd/ekho/blob/main/CHANGELOG.md>.
 

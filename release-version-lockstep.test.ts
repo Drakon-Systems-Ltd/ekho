@@ -182,7 +182,7 @@ describe("release version lockstep", () => {
       expect(text, rel).not.toMatch(/(?:closes|fixes|resolves|completes) #155/i);
       expect(text, rel).not.toMatch(unpublishedLanguage);
     }
-    expect(section("packages/sdk/CHANGELOG.md")).toContain("The SDK has no method for `POST /v1/delivery-phases` in this release.");
+    expect(section("packages/sdk/CHANGELOG.md")).toContain("`EkhoAgentClient.reportDeliveryPhases` posts delivery phase reports to `POST /v1/delivery-phases`");
     expect(section("packages/openclaw-plugin/CHANGELOG.md")).toContain(
       "The plugin does not send delivery phase reports in this release."
     );
