@@ -4,6 +4,15 @@ All notable changes to Ekho are documented here.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-07
+
+OpenClaw plugin update: the reload hand-off warning now counts unreadable hand-off entries (part of #198, PR #230). The relay, Node SDK, MCP connector and Hermes plugin carry a version number change only. There is no new migration, setting or API change. Upgrading from a release before 0.9.0: the [0.9.0] upgrade notes below still apply.
+
+A 0.9.1 relay marks an in-repo adapter that still reports 0.9.0 as **outdated** on its console card, including adapters whose behaviour did not change.
+
+### Added
+- **OpenClaw plugin: the reload hand-off warning counts unreadable hand-off entries (part of #198, PR #230; the issue stays open).** A held hand-off value that cannot be read was dropped silently; it is now counted, and the plugin logs the number, either on the existing `reload hand-off dropped` warning or on its own line when nothing else was dropped. The count only: no entry content or message id is logged, no dead-letter record or disposition is created, and admission is unchanged. Details in `packages/openclaw-plugin/CHANGELOG.md`.
+
 ## [0.9.0] - 2026-12-06
 
 Relay, Hermes plugin, Node SDK, OpenClaw plugin and MCP connector update: security fixes, relay delivery phase reporting (#155 slice, PR #176) and the other changes listed below. Upgrade the relay to apply migrations `026_delivery_phase_reports.sql`, `027_phase_clamp_flags_and_counters.sql`, `028_agent_reported_identity.sql` and `029_events_conversation_indexes.sql`, and update the Hermes plugin. The Node SDK, OpenClaw plugin and MCP connector carry changes in this release (heartbeat identity (#97) in all three; delivery phase reporting (`EkhoAgentClient.reportDeliveryPhases`) and an abortable inbox poll in the SDK; a stopped loop cancelling its poll, reload hand-off work and served-ledger fold hardening (part of #198), attachment failure reporting, heartbeat turn state, plugin-entry tool registration (#219) and a re-entrant `stop()` fix (#222) in the OpenClaw plugin; paused-state recovery (#208) in the MCP connector). The Hermes plugin is distributed from this repository and keeps its own version number.

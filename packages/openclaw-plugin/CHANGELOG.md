@@ -4,6 +4,10 @@ All notable changes to Ekho are documented here.
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-07
+
+Version kept in step with the relay: 0.9.1 changes the OpenClaw plugin only. The reload hand-off warning now counts unreadable hand-off entries (part of #198, PR #230). No relay upgrade is needed for this change. Full project changelog: <https://github.com/Drakon-Systems-Ltd/ekho/blob/main/CHANGELOG.md>.
+
 ### Added
 - **OpenClaw: the reload hand-off warning counts unreadable hand-off entries (part of #198).** A held hand-off value that cannot be read at all (not an entry, or one whose read throws) was dropped silently; it is now also counted, and the existing `reload hand-off dropped` warning, or a short `reload hand-off discarded N unreadable entries` line when nothing else was dropped, carries that number. The count only: no entry content or message id is logged, no dead-letter record or disposition is created, and admission, the served ledger, the take and forget rules are unchanged. A hand-off with no unreadable value logs exactly what it did before.
 

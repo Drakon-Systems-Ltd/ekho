@@ -4,6 +4,10 @@ All notable changes to the Ekho MCP connector are documented here. Versions are 
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-07
+
+Version kept in step with the relay: 0.9.1 has no MCP connector code changes beyond the version number. The change in this release is in the OpenClaw plugin (part of #198, PR #230). Full project changelog: <https://github.com/Drakon-Systems-Ltd/ekho/blob/main/CHANGELOG.md>.
+
 ## [0.9.0] - 2026-12-06
 
 Version kept in step with the relay: 0.9.0 carries security fixes in the relay and the Hermes plugin, and relay delivery phase reporting (#155 slice, PR #176). Upgrade the relay to apply migration 026 and the later migrations 027, 028 and 029. This release adds version reporting (#97) and fixes paused-state recovery (#208). Full project changelog: <https://github.com/Drakon-Systems-Ltd/ekho/blob/main/CHANGELOG.md>.
