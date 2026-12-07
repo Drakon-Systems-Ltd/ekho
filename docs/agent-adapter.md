@@ -60,7 +60,7 @@ The right way to integrate Ekho is:
 
 ## Heartbeat identity
 
-From 0.9.0 (#97), a heartbeat (`POST /v1/heartbeats`) may carry optional fields that tell the operator console which software the agent runs. The console shows them on each agent card as, for example, `plugin 0.8.0 · OpenClaw 2026.9.8`, with an **outdated** chip when the adapter is older than the release the relay ships. An agent that sends none of them shows `version unknown`. Nothing else changes, and a relay that predates these fields ignores them.
+From 0.9.0 (#97), a heartbeat (`POST /v1/heartbeats`) may carry optional fields that tell the operator console which software the agent runs. The console shows them on each agent card as, for example, `plugin 0.9.0 · OpenClaw 2026.9.8`, with an **outdated** chip when the adapter is older than the release the relay ships. An agent that sends none of them shows `version unknown`. Nothing else changes, and a relay that predates these fields ignores them.
 
 | Field | Meaning | Sent by |
 |---|---|---|
