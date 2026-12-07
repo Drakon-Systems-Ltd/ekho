@@ -93,10 +93,37 @@ describe("release version lockstep", () => {
     }
   });
 
-  it("keeps final release copy generic and publication-neutral", () => {
+  // The newest dated section of a changelog is the one for this version, and
+  // a section is looked up by its own number so older claims stay pinned.
+  const section = (rel: string, version: string): string => {
+    const found = read(rel)
+      .split(/^## \[/m)
+      .find((chunk) => chunk.startsWith(`${version}] - `));
+    expect(found, `${rel} [${version}] section`).toBeTruthy();
+    return found!;
+  };
+  const unpublishedLanguage = /not yet published|release candidate|is a candidate|is released|now (?:live|available) on npm/i;
+
+  it("keeps the current release copy truthful and publication-neutral", () => {
     const changelog = read("CHANGELOG.md").split(/^## \[/m)[2];
     expect(changelog, "current version changelog section").toBeTruthy();
     expect(changelog).toMatch(new RegExp(`^${expected.replace(/\./g, "\\.")}\\] - \\d{4}-\\d{2}-\\d{2}\\n`));
+    expect(changelog).toContain("(part of #198, PR #230; the issue stays open)");
+    expect(changelog).toContain("The relay, Node SDK, MCP connector and Hermes plugin carry a version number change only.");
+    expect(changelog).toContain("There is no new migration, setting or API change.");
+    expect(changelog).not.toMatch(/(?:closes|fixes|resolves|completes) #198/i);
+    expect(changelog).not.toMatch(unpublishedLanguage);
+
+    const readme = read("README.md");
+    expect(readme).toContain(`## Project Status\n\nEkho \`v${expected}\` is the release version.`);
+    expect(readme).not.toMatch(/current release candidate|not yet published|is a candidate|is released/i);
+    expect(readme).toContain(
+      `**Release version:** \`v${expected}\` makes the OpenClaw plugin's reload hand-off warning count unreadable hand-off entries (part of #198, PR #230).`
+    );
+  });
+
+  it("keeps the 0.9.0 release copy generic", () => {
+    const changelog = section("CHANGELOG.md", "0.9.0");
     expect(changelog).toMatch(
       /\] - \d{4}-\d{2}-\d{2}\n\nRelay, Hermes plugin, Node SDK, OpenClaw plugin and MCP connector update: security fixes, relay delivery phase reporting \(#155 slice, PR #176\) and the other changes listed below\./
     );
@@ -136,36 +163,40 @@ describe("release version lockstep", () => {
     expect(changelog).toContain("The Node SDK, OpenClaw plugin and MCP connector carry changes in this release");
     expect(changelog).not.toMatch(/have no code changes in this release|No OpenClaw plugin, Node SDK or MCP connector update is needed/);
 
+    // The README intro still tells an operator coming from before 0.9.0 what to do.
     const readme = read("README.md");
-    expect(readme).toContain(`**Release version:** \`v${expected}\``);
-    expect(readme).toContain(`## Project Status\n\nEkho \`v${expected}\` is the release version.`);
-    expect(readme).not.toMatch(/current release candidate|not yet published|is a candidate|is released/i);
-    expect(readme).toContain(
-      `**Release version:** \`v${expected}\` adds relay delivery phase reporting (#155 slice, PR #176) and security fixes.`
-    );
+    expect(readme).toContain("`v0.9.0` added relay delivery phase reporting (#155 slice, PR #176) and security fixes.");
     const intro = readme.split("## How it works")[0];
     expect(intro).toContain("Upgrade the relay to apply migrations 026 to 029.");
     expect(intro).not.toMatch(/have no code changes in this release/);
-    expect(intro).toContain("No bundled adapter sends these reports in this release");
+    expect(intro).toContain("No bundled adapter sends these reports.");
     expect(intro).toContain("Node SDK callers can submit them");
     expect(intro).toContain("they do not establish that a delivery was answered");
     expect(intro).not.toMatch(/(?:closes|fixes|resolves|completes) #155/i);
   });
 
   it("keeps each package's current changelog section truthful about this release", () => {
-    // Parse the current version's section of EACH package changelog on its own,
-    // so a claim in an older section cannot satisfy or fail these checks.
-    const section = (rel: string): string => {
-      const found = read(rel)
-        .split(/^## \[/m)
-        .find((chunk) => chunk.startsWith(`${expected}] - `));
-      expect(found, `${rel} [${expected}] section`).toBeTruthy();
-      return found!;
+    const rootHeading = section("CHANGELOG.md", expected).split("\n", 1)[0];
+    const says: Record<string, string> = {
+      "packages/sdk/CHANGELOG.md": "has no Node SDK code changes beyond the version number",
+      "packages/openclaw-plugin/CHANGELOG.md": "changes the OpenClaw plugin only",
+      "packages/mcp-connector/CHANGELOG.md": "has no MCP connector code changes beyond the version number"
     };
-    const rootHeading = section("CHANGELOG.md").split("\n", 1)[0];
-    const unpublishedLanguage = /not yet published|release candidate|is a candidate|is released|now (?:live|available) on npm/i;
+    for (const [rel, marker] of Object.entries(says)) {
+      const text = section(rel, expected);
+      expect(text.split("\n", 1)[0], rel).toBe(rootHeading);
+      expect(text, rel).toMatch(/^[^\n]*\n\nVersion kept in step with the relay: /);
+      expect(text, rel).toContain(marker);
+      expect(text, rel).toContain("part of #198, PR #230");
+      expect(text, rel).not.toMatch(/(?:closes|fixes|resolves|completes) #198/i);
+      expect(text, rel).not.toMatch(unpublishedLanguage);
+    }
+  });
 
-    // The SDK, OpenClaw plugin and MCP connector each changed in this release;
+  it("keeps each package's 0.9.0 changelog section truthful", () => {
+    const rootHeading = section("CHANGELOG.md", "0.9.0").split("\n", 1)[0];
+
+    // The SDK, OpenClaw plugin and MCP connector each changed in 0.9.0;
     // each section says what it carries (a marker from its own entries), never
     // claims "no changes", and stays generic about the security fixes.
     const carries: Record<string, string> = {
@@ -174,7 +205,7 @@ describe("release version lockstep", () => {
       "packages/mcp-connector/CHANGELOG.md": "(#97)"
     };
     for (const rel of ["packages/sdk/CHANGELOG.md", "packages/openclaw-plugin/CHANGELOG.md", "packages/mcp-connector/CHANGELOG.md"]) {
-      const text = section(rel);
+      const text = section(rel, "0.9.0");
       expect(text.split("\n", 1)[0], rel).toBe(rootHeading);
       expect(text, rel).toMatch(/^[^\n]*\n\nVersion kept in step with the relay: /);
       expect(text, rel).not.toMatch(/No (?:SDK|OpenClaw plugin|MCP connector) changes\.|update is required/);
@@ -185,8 +216,8 @@ describe("release version lockstep", () => {
       expect(text, rel).not.toMatch(/(?:closes|fixes|resolves|completes) #155/i);
       expect(text, rel).not.toMatch(unpublishedLanguage);
     }
-    expect(section("packages/sdk/CHANGELOG.md")).toContain("`EkhoAgentClient.reportDeliveryPhases` posts delivery phase reports to `POST /v1/delivery-phases`");
-    expect(section("packages/openclaw-plugin/CHANGELOG.md")).toContain(
+    expect(section("packages/sdk/CHANGELOG.md", "0.9.0")).toContain("`EkhoAgentClient.reportDeliveryPhases` posts delivery phase reports to `POST /v1/delivery-phases`");
+    expect(section("packages/openclaw-plugin/CHANGELOG.md", "0.9.0")).toContain(
       "The plugin does not send delivery phase reports in this release."
     );
   });

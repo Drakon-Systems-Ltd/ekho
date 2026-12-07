@@ -14,7 +14,7 @@ import re
 import sys
 from typing import Any, Dict, Mapping, Optional
 
-ADAPTER_VERSION = "0.9.0"
+ADAPTER_VERSION = "0.9.1"
 
 # The relay's version charset (packages/relay/src/agent-identity.ts).
 _VERSION_TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,63}")

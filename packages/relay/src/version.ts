@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
  * GET /, /metrics and the A2A agent card all read it from here.
  * release-version-lockstep.test.ts keeps it equal to every package.json.
  */
-export const RELAY_VERSION = "0.9.0";
+export const RELAY_VERSION = "0.9.1";
 
 /**
  * Newest release this relay knows of for each adapter, used for the console's
