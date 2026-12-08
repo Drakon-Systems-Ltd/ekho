@@ -17,6 +17,8 @@ Output is one line per row, with each path printed using Python `ascii()`, then 
 - `goalpost-inventory: INCOMPLETE`, exit 1, for malformed input, a shallow repository, no single
   merge base, unreadable objects, a submodule change or any other error. No Git or source text is printed.
 
+`COMPLETE 0 row(s)` means no row below matched. It does not mean no test was removed: see "Not checked".
+
 ## Rows
 
 | Row | Reported when |
@@ -41,7 +43,7 @@ under a test directory is listed. Over-listing is intended.
 
 File contents of any kind, test case counts, assertions, skips, suppressions, sensitive paths,
 workflows, shell, YAML, Markdown, the PR description, a rename with any edit (it shows as `removed`
-plus a new file), symlinks, submodules, mode changes and added files.
+plus a new file), symlinks, submodules, mode changes, added files and any test file whose path the table above does not match.
 
 ## Tests
 

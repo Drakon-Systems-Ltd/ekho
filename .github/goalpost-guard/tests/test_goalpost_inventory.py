@@ -128,12 +128,17 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual((code, lines, err), (1, [INCOMPLETE], ""), args)
 
     def test_shallow_clone_is_incomplete(self):
-        repo, base, head = self.pair({"tests/test_app.py": TEST}, remove=["tests/test_app.py"])
+        repo = Repo(self)
+        repo.commit({"src/app.py": SOURCE})
+        base = repo.commit({"tests/test_app.py": TEST})
+        head = repo.commit(remove=["tests/test_app.py"])
         clone = tempfile.TemporaryDirectory()
         self.addCleanup(clone.cleanup)
-        git(clone.name, "clone", "-q", "--depth", "1", "file://" + repo.dir, clone.name + "/c")
+        git(clone.name, "clone", "-q", "--depth", "2", "file://" + repo.dir, clone.name + "/c")
         shallow = Repo.__new__(Repo)
         shallow.dir = clone.name + "/c"
+        self.assertEqual(git(shallow.dir, "rev-parse", "--is-shallow-repository"), "true")
+        self.assertEqual(git(shallow.dir, "cat-file", "-t", base), "commit")  # both commits exist
         code, lines, err = shallow.run(base, head)
         self.assertEqual((code, lines, err), (1, [INCOMPLETE], ""))
 
