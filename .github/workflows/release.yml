@@ -166,6 +166,9 @@ jobs:
         with:
           context: .
           platforms: ${{ matrix.platform }}
+          # #195: the context has no .git, so the console and relay learn their commit from here.
+          build-args: |
+            EKHO_BUILD_SHA=${{ github.sha }}
           outputs: type=image,name=${{ needs.verify.outputs.image }},push-by-digest=true,name-canonical=true,push=true
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ steps.plat.outputs.slug }}
