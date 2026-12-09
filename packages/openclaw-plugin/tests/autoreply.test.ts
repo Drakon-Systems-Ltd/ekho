@@ -18,6 +18,8 @@ import {
   recordBatch,
   recordVerifications,
   stashDeferred,
+  roomRecordFor,
+  roomsWithStashRecords,
   stashVerdicts,
   heldKey,
   listRetryableDeferred,
@@ -257,33 +259,57 @@ describe("bounded peer delegation", () => {
     expect(p).not.toContain('recipient_agent_id="agent_jarvis"');
   });
 
-  it("frames a room message with room_id even when the room is missing from the cached room list (#243)", () => {
-    const m = msg({
-      sender_kind: "agent",
-      sender_agent_id: "agent_jarvis",
-      conversation_id: "room_fresh",
-      body: { text: "opened this a minute ago" }
-    });
+  it("frames a direct thread 1:1 whatever its conversation id looks like, with or without a rooms list (#243)", () => {
+    const m = msg({ sender_kind: "agent", sender_agent_id: "agent_jarvis", conversation_id: "room_looks_like_one", body: { text: "hi" } });
     for (const rooms of [undefined, [], [{ id: "room_other", name: "Older room" }]]) {
-      const batch: any = {
-        messages: [m],
-        operator_trusted: false,
-        roster: [{ agent_id: "agent_jarvis", display_name: "Jarvis" }],
-        ...(rooms ? { rooms } : {})
-      };
+      const batch: any = { messages: [m], operator_trusted: false, roster: [], ...(rooms ? { rooms } : {}) };
       const p = buildPrompt([m], batch);
-      expect(p).toContain('room_id="room_fresh"');
-      expect(p).toContain("goes to every member");
-      // Never the 1:1 framing the relay rejects for a room conversation.
-      expect(p).not.toContain('recipient_agent_id="agent_jarvis", conversation_id="room_fresh"');
+      expect(p).toContain('recipient_agent_id="agent_jarvis", conversation_id="room_looks_like_one"');
+      expect(p).not.toContain("room_id=");
     }
   });
 
-  it("keeps the 1:1 framing for a direct (non-room) conversation (#243)", () => {
+  it("keeps the 1:1 framing for an ordinary direct conversation (#243)", () => {
     const m = msg({ sender_kind: "agent", sender_agent_id: "agent_jarvis", conversation_id: "conv_dm", body: { text: "hi" } });
     const p = buildPrompt([m], { messages: [m], operator_trusted: false, roster: [], rooms: [] } as any);
     expect(p).toContain('recipient_agent_id="agent_jarvis", conversation_id="conv_dm"');
     expect(p).not.toContain("room_id=");
+  });
+
+  it("a deferred room message replayed under a batch without its room is still framed with room_id (#243)", () => {
+    const s = createAutoReplyState();
+    const m = msg({ message_id: "m1", sender_kind: "agent", sender_agent_id: "agent_jarvis", conversation_id: "conv_r", body: { text: "hello room" } });
+    // The delivering batch lists the room: its record rides with the stash.
+    const delivering: any = { messages: [m], rooms: [{ id: "conv_r", name: "Ops room" }] };
+    stashDeferred(s, "conv_r", [m], {}, 1_000, undefined, undefined, false, roomRecordFor(delivering, "conv_r"));
+    const stash = s.deferredByConversation.get("conv_r")!;
+    expect(stash.room).toEqual({ id: "conv_r", name: "Ops room" });
+    // Replay batches from a later tick that no longer list it (or have no rooms at all).
+    for (const rooms of [undefined, [], [{ id: "room_other", name: "Other" }]]) {
+      const later: any = { messages: [], operator_trusted: false, roster: [], ...(rooms ? { rooms } : {}) };
+      const replay = { ...later, rooms: roomsWithStashRecords(later.rooms, [stash]) };
+      const p = buildPrompt(stash.messages, replay);
+      expect(p).toContain('room_id="conv_r"');
+      expect(p).toContain("goes to every member");
+    }
+  });
+
+  it("a stash with no room record adds nothing to the replay batch, and the batch's own entry wins (#243)", () => {
+    const s = createAutoReplyState();
+    const m = msg({ message_id: "m1", conversation_id: "conv_d" });
+    stashDeferred(s, "conv_d", [m], {}, 1_000);
+    const stash = s.deferredByConversation.get("conv_d")!;
+    expect(stash.room).toBeUndefined();
+    expect(roomsWithStashRecords(undefined, [stash])).toBeUndefined();
+    expect(roomsWithStashRecords([], [stash])).toEqual([]);
+    // A later deferral without a record keeps the stored one; a newer record replaces it.
+    stashDeferred(s, "conv_r", [m], {}, 1_000, undefined, undefined, false, { id: "conv_r", name: "Old name" });
+    stashDeferred(s, "conv_r", [m], {}, 2_000);
+    expect(s.deferredByConversation.get("conv_r")!.room?.name).toBe("Old name");
+    stashDeferred(s, "conv_r", [m], {}, 3_000, undefined, undefined, false, { id: "conv_r", name: "New name" });
+    const withRecord = s.deferredByConversation.get("conv_r")!;
+    expect(withRecord.room?.name).toBe("New name");
+    expect(roomsWithStashRecords([{ id: "conv_r", name: "Batch name" }], [withRecord])).toEqual([{ id: "conv_r", name: "Batch name" }]);
   });
 
   it("surfaces the open-a-room doctrine line when teammates are present", () => {

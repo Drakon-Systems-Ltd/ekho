@@ -558,8 +558,42 @@ class DeferredDrop(NamedTuple):
     reason: str
 
 
+def room_record_for(rooms: Optional[Sequence[Any]], conversation_id: str) -> Optional[Dict[str, str]]:
+    """The relay's ``{id, name}`` room record for ``conversation_id`` in ``rooms``,
+    or None. No prefix guess: absent means the plugin does not know."""
+    for room in rooms or ():
+        rid = room.get("id") if isinstance(room, dict) else getattr(room, "id", None)
+        rname = room.get("name") if isinstance(room, dict) else getattr(room, "name", None)
+        if rid and rname and str(rid) == conversation_id:
+            return {"id": str(rid), "name": str(rname)}
+    return None
+
+
+def rooms_with_stash_records(
+    rooms: Optional[Sequence[Any]], stashes: Sequence[Optional[Dict[str, Any]]]
+) -> Optional[List[Any]]:
+    """``rooms`` plus the room records carried by ``stashes``. The batch's own
+    entry wins; a stash record is added only for an id the batch does not list,
+    so a replayed turn keeps the room framing its message was received under.
+    Reply framing only; it never widens history access."""
+    extra = [s["room"] for s in stashes if s and s.get("room")]
+    if not extra:
+        return None if rooms is None else list(rooms)
+    out: List[Any] = list(rooms or [])
+    known = {
+        str(r.get("id") if isinstance(r, dict) else getattr(r, "id", None)) for r in out
+    }
+    for rec in extra:
+        if rec["id"] not in known:
+            out.append(rec)
+            known.add(rec["id"])
+    return out
+
+
 def build_stash(
-    entries: Sequence[Dict[str, Any]], first_deferred_at: float
+    entries: Sequence[Dict[str, Any]],
+    first_deferred_at: float,
+    room: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Assemble a stash from its entries.
 
@@ -576,11 +610,16 @@ def build_stash(
         {"message": e["message"], "verification": e.get("verification")}
         for e in entries
     ]
-    return {
+    stash: Dict[str, Any] = {
         "entries": listed,
         "messages": [e["message"] for e in listed],
         "first_deferred_at": first_deferred_at,
     }
+    if room:
+        # The relay's own room record from the batch that delivered these
+        # messages; replay uses it for reply framing only.
+        stash["room"] = room
+    return stash
 
 
 def stash_verdicts(stash: Dict[str, Any]) -> Dict[Tuple[Any, str], Any]:
@@ -598,6 +637,7 @@ def stash_deferred(
     messages: List[Any],
     verifications: Optional[Dict[Any, Any]],
     now: float,
+    room: Optional[Dict[str, str]] = None,
 ) -> List[DeferredDrop]:
     """Stash (or merge into) a conversation's deferred messages so a later tick
     can retry the floor. Dedupes by ``held_key``, keeps the newest slice, and
@@ -653,7 +693,7 @@ def stash_deferred(
             DeferredDrop(conversation_id, overflowed, DEFERRED_OVERFLOW_REASON)
         )
     state.deferred_by_conversation[conversation_id] = build_stash(
-        merged, existing.get("first_deferred_at", now)
+        merged, existing.get("first_deferred_at", now), room or existing.get("room")
     )
     while len(state.deferred_by_conversation) > DEFERRED_CONVERSATION_CAP:
         victim = next(iter(state.deferred_by_conversation))
@@ -1485,11 +1525,6 @@ def _budget_note(turn: int, budget: int, remaining: int, reenergised: bool) -> s
     )
 
 
-def is_room_conversation_id(conversation_id: Any) -> bool:
-    """True when a conversation id names a topic room (the relay mints "room_...")."""
-    return isinstance(conversation_id, str) and conversation_id.strip().startswith("room_")
-
-
 def build_prompt(
     messages: Sequence[Any],
     operator_trusted: bool,
@@ -1608,18 +1643,14 @@ def build_prompt(
             annotated_convs.add(conv)
         # A room message: replying goes to the whole room (recipient is the
         # room), so point the agent at ekho_send with room_id, not a 1:1 reply.
-        # A room id is minted relay-side as "room_...", so the prefix alone proves
-        # a room even when the cached room list predates it. Never fall back to
-        # the 1:1 framing for one: the relay rejects it as a mismatch (#243).
+        # Only the relay's own room record (inbox rooms, or the record a held-back
+        # message carried in its stash) makes this a room reply. The id's shape
+        # proves nothing: a direct thread may carry any conversation id, so with
+        # no record the framing stays 1:1 and the relay classifies the send (#243).
         room_name = room_names.get(conv)
         if room_name:
             reply_via = (
                 f'reply into the room "{room_name}" with ekho_send using '
-                f'room_id="{conv}" (your reply goes to every member)'
-            )
-        elif is_room_conversation_id(conv):
-            reply_via = (
-                f'reply into this room with ekho_send using '
                 f'room_id="{conv}" (your reply goes to every member)'
             )
         else:
@@ -2173,7 +2204,7 @@ def process_inbox_once(
                     peer_budget_remaining=(
                         {conv: max(0, conv_budget - used)} if conv_budget > 0 else {}
                     ),
-                    rooms=getattr(inbox, "rooms", None),
+                    rooms=rooms_with_stash_records(getattr(inbox, "rooms", None), [stash]),
                     conversation_budgets=room_budgets,
                     # #16: tell the turn it is late, and how late. Without this it
                     # answers a 10-minute-old message as if it were the thread head.
@@ -2261,7 +2292,7 @@ def process_inbox_once(
                 peer_budget_remaining=(
                     {conv: max(0, conv_budget - used)} if conv_budget > 0 else {}
                 ),
-                rooms=getattr(inbox, "rooms", None),
+                rooms=rooms_with_stash_records(getattr(inbox, "rooms", None), [stash]),
                 conversation_budgets=room_budgets,
                 deferred={
                     "conversation_id": conv,
@@ -2423,7 +2454,10 @@ def process_inbox_once(
     for conv, msgs in deferred.items():
         # Neither cap drops anything silently (#78): whatever a stash cannot
         # keep was acked, so it leaves a dead-letter record and a WARNING.
-        for drop in stash_deferred(state, conv, msgs, batch_verdicts, now):
+        for drop in stash_deferred(
+            state, conv, msgs, batch_verdicts, now,
+            room=room_record_for(getattr(inbox, "rooms", None), conv),
+        ):
             if drop.reason == DEFERRED_OVERFLOW_REASON:
                 log.warning(
                     "[ekho-autoreply] deferred conversation %s overflowed the "
@@ -2474,7 +2508,10 @@ def process_inbox_once(
                 conversation_history=fresh_hist,
                 peer_turn_budget=eff_budget,
                 peer_budget_remaining=peer_budget_remaining,
-                rooms=getattr(inbox, "rooms", None),
+                rooms=rooms_with_stash_records(
+                    getattr(inbox, "rooms", None),
+                    [state.deferred_by_conversation.get(c) for c in covered_convs],
+                ),
                 conversation_budgets=room_budgets,
                 deferred=cover_deferred,
                 snapshot_verifier=snapshot_verifier,

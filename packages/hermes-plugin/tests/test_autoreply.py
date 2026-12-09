@@ -847,19 +847,18 @@ def test_build_prompt_frames_room_message_as_reply_to_room():
     assert 'recipient_agent_id="agent_jarvis"' not in prompt
 
 
-def test_build_prompt_frames_unknown_room_with_room_id_not_one_to_one():
-    # #243: a room created after the last rooms fetch is absent from the cache.
+def test_build_prompt_frames_direct_thread_one_to_one_whatever_its_id_looks_like():
+    # #243: no room record means no room framing; an id's shape proves nothing.
     peer = _msg(
         sender_kind="agent",
         sender_agent_id="agent_jarvis",
-        conversation_id="room_fresh",
-        body={"text": "opened this a minute ago"},
+        conversation_id="room_looks_like_one",
+        body={"text": "hi"},
     )
     for rooms in (None, [], [{"id": "room_other", "name": "Older room"}]):
         prompt = build_prompt([peer], operator_trusted=False, rooms=rooms)
-        assert 'room_id="room_fresh"' in prompt
-        assert "goes to every member" in prompt
-        assert 'recipient_agent_id="agent_jarvis", conversation_id="room_fresh"' not in prompt
+        assert 'recipient_agent_id="agent_jarvis", conversation_id="room_looks_like_one"' in prompt
+        assert "room_id=" not in prompt
 
 
 def test_build_prompt_keeps_one_to_one_framing_for_direct_conversation():
@@ -872,6 +871,54 @@ def test_build_prompt_keeps_one_to_one_framing_for_direct_conversation():
     prompt = build_prompt([peer], operator_trusted=False, rooms=[])
     assert 'recipient_agent_id="agent_jarvis", conversation_id="conv_dm"' in prompt
     assert "room_id=" not in prompt
+
+
+def test_deferred_room_message_replayed_without_its_room_keeps_room_framing():
+    # #243: the stash carries the relay's room record from the delivering batch.
+    state = _state()
+    peer = _msg(
+        message_id="m1",
+        sender_kind="agent",
+        sender_agent_id="agent_jarvis",
+        conversation_id="conv_r",
+        body={"text": "hello room"},
+    )
+    delivering = [{"id": "conv_r", "name": "Ops room"}]
+    stash_deferred(
+        state, "conv_r", [peer], {}, 1.0,
+        room=autoreply.room_record_for(delivering, "conv_r"),
+    )
+    stash = state.deferred_by_conversation["conv_r"]
+    assert stash["room"] == {"id": "conv_r", "name": "Ops room"}
+    # Later ticks that no longer list the room (or carry no rooms at all).
+    for later in (None, [], [{"id": "room_other", "name": "Other"}]):
+        rooms = autoreply.rooms_with_stash_records(later, [stash])
+        prompt = build_prompt(stash["messages"], operator_trusted=False, rooms=rooms)
+        assert 'room_id="conv_r"' in prompt
+        assert "goes to every member" in prompt
+
+
+def test_stash_room_record_is_only_carried_never_guessed():
+    state = _state()
+    m = _msg(message_id="m1", conversation_id="conv_d")
+    stash_deferred(state, "conv_d", [m], {}, 1.0)
+    stash = state.deferred_by_conversation["conv_d"]
+    assert "room" not in stash
+    assert autoreply.rooms_with_stash_records(None, [stash]) is None
+    assert autoreply.rooms_with_stash_records([], [stash]) == []
+    # A later deferral with no record keeps the stored one; a newer one replaces it.
+    stash_deferred(state, "conv_r", [m], {}, 1.0, room={"id": "conv_r", "name": "Old name"})
+    stash_deferred(state, "conv_r", [m], {}, 2.0)
+    assert state.deferred_by_conversation["conv_r"]["room"]["name"] == "Old name"
+    stash_deferred(state, "conv_r", [m], {}, 3.0, room={"id": "conv_r", "name": "New name"})
+    with_record = state.deferred_by_conversation["conv_r"]
+    assert with_record["room"]["name"] == "New name"
+    # The batch's own entry wins over the stash's.
+    merged = autoreply.rooms_with_stash_records(
+        [{"id": "conv_r", "name": "Batch name"}], [with_record]
+    )
+    assert merged == [{"id": "conv_r", "name": "Batch name"}]
+    assert autoreply.room_record_for([{"id": "x", "name": "X"}], "conv_r") is None
 
 
 def test_plan_floor_turn_agent_responds_only_to_granted_conversations():

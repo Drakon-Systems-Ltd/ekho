@@ -904,6 +904,10 @@ export interface DeferredStash {
   /** Derived, read-only view for the logs and the dead-letter sink. */
   messages: InboxMessage[];
   firstDeferredAtMs: number;
+  /** The relay's own `{id, name}` room record for this conversation, from the
+   *  batch that delivered the held-back message. Replay uses it for reply
+   *  framing only (never for history access). Absent when the relay gave none. */
+  room?: { id: string; name: string };
 }
 
 /** Assemble a stash from its entries.
@@ -913,9 +917,38 @@ export interface DeferredStash {
  *  misrepresent one of them — which is exactly how a retained unsigned operator
  *  message came to wear a signed replacement's verdict. Read verdicts with
  *  `stashVerdicts`. */
-export function buildStash(entries: DeferredStashEntry[], firstDeferredAtMs: number): DeferredStash {
+export function buildStash(
+  entries: DeferredStashEntry[],
+  firstDeferredAtMs: number,
+  room?: { id: string; name: string }
+): DeferredStash {
   const listed = entries.map((e) => ({ message: e.message, verification: e.verification ?? null, generation: e.generation }));
-  return { entries: listed, messages: listed.map((e) => e.message), firstDeferredAtMs };
+  return { entries: listed, messages: listed.map((e) => e.message), firstDeferredAtMs, ...(room ? { room } : {}) };
+}
+
+/** The relay's room record for `conversationId` in `batch.rooms`, if it lists
+ *  one. No prefix guess: absent means the plugin does not know. */
+export function roomRecordFor(
+  batch: { rooms?: Array<{ id: string; name: string }> } | undefined,
+  conversationId: string
+): { id: string; name: string } | undefined {
+  const hit = (batch?.rooms ?? []).find((r) => r?.id === conversationId && r.name);
+  return hit ? { id: hit.id, name: hit.name } : undefined;
+}
+
+/** `batch.rooms` plus the room records carried by the given stashes. The
+ *  batch's own entry wins; a stash record is added only for an id the batch does
+ *  not list, so a replayed turn keeps the room framing its message was received
+ *  under. Reply framing only. */
+export function roomsWithStashRecords(
+  rooms: Array<{ id: string; name: string }> | undefined,
+  stashes: Array<DeferredStash | undefined>
+): Array<{ id: string; name: string }> | undefined {
+  const extra = stashes.flatMap((s) => (s?.room ? [s.room] : []));
+  if (extra.length === 0) return rooms;
+  const out = [...(rooms ?? [])];
+  for (const r of extra) if (!out.some((x) => x?.id === r.id)) out.push(r);
+  return out;
 }
 
 /** A stash entry's verdict as it may be rendered under `generation` (#149).
@@ -1014,7 +1047,10 @@ export function stashDeferred(
   /** These messages have not had a floor attempt yet (#111: acked in flight
    *  when the predecessor stopped). The conversation's clock restarts at
    *  `nowMs`, so an overdue stash cannot carry them past the floor. */
-  restartClock = false
+  restartClock = false,
+  /** The relay's room record for this conversation, when the delivering batch
+   *  listed one. Replaces a stored record; an absent one keeps what is stored. */
+  room?: { id: string; name: string }
 ): DeferredDrop[] {
   const existing = state.deferredByConversation.get(conversationId);
   const origin = restartClock ? nowMs : firstDeferredAtMs ?? nowMs;
@@ -1052,7 +1088,7 @@ export function stashDeferred(
   state.deferredByConversation.delete(conversationId);
   state.deferredByConversation.set(
     conversationId,
-    buildStash(merged, existing && !restartClock ? existing.firstDeferredAtMs : origin)
+    buildStash(merged, existing && !restartClock ? existing.firstDeferredAtMs : origin, room ?? existing?.room)
   );
   while (state.deferredByConversation.size > DEFERRED_CONVERSATION_CAP) {
     const oldest = state.deferredByConversation.keys().next().value as string | undefined;
@@ -1863,11 +1899,6 @@ function budgetNote(turn: number, budget: number, remaining: number, reenergised
   );
 }
 
-/** True when a conversation id names a topic room (the relay mints them as "room_…"). */
-export function isRoomConversationId(id: unknown): boolean {
-  return typeof id === "string" && id.trim().startsWith("room_");
-}
-
 export function buildPrompt(
   messages: InboxMessage[],
   batch: InboxBatch,
@@ -1961,16 +1992,13 @@ export function buildPrompt(
     }
     // A room message: replying goes to the whole room (recipient is the room),
     // so point the agent at ekho_send with room_id rather than a 1:1 reply.
-    // A room id is minted relay-side as "room_…", so the prefix alone proves a
-    // room even when the cached room list predates it (a room created after the
-    // last fetch). Never fall back to the 1:1 framing for one: the relay rejects
-    // that as a recipient/conversation mismatch (#243).
+    // Only the relay's own room record (batch.rooms, or the record a held-back
+    // message carried in its stash) makes this a room reply. The id's shape
+    // proves nothing: a direct thread may carry any conversation id, so with no
+    // record the framing stays 1:1 and the relay classifies the send (#243).
     const roomName = roomNames.get(m.conversation_id);
-    const isRoom = isRoomConversationId(m.conversation_id);
     const replyVia = roomName
       ? `reply into the room "${roomName}" with ekho_send using room_id="${m.conversation_id}" (your reply goes to every member)`
-      : isRoom
-      ? `reply into this room with ekho_send using room_id="${m.conversation_id}" (your reply goes to every member)`
       : `reply with ekho_send using recipient_agent_id="${m.sender_agent_id}", conversation_id="${m.conversation_id}"`;
     // Body is fenced with the per-turn token AND every line is indented, so no
     // line the sender submits can appear at column 0 where the plugin's own
@@ -2948,7 +2976,7 @@ export function startAutoReply(opts: {
         // the overrun clock runs from the ORIGINAL deferral, not from the
         // reload — unless something in it never had a floor attempt.
         const pushedOut = new Set<InboxMessage>();
-        for (const drop of stashDeferred(state, conv, group.messages, group.verdicts, nowMs, tickGeneration, group.firstAt, group.inflight)) {
+        for (const drop of stashDeferred(state, conv, group.messages, group.verdicts, nowMs, tickGeneration, group.firstAt, group.inflight, roomRecordFor(batch, conv))) {
           quietly(
             "warn",
             `[ekho-autoreply] re-admitted conversation ${drop.conversationId} hit a stash cap (${drop.reason}) — ` +
@@ -3195,6 +3223,7 @@ export function startAutoReply(opts: {
       const convBudget = effectiveConversationBudget(batch, conversationId, eff.peerTurnBudget);
       const turnBatch: InboxBatch = {
         ...batch,
+        rooms: roomsWithStashRecords(batch.rooms, [stash]),
         conversation_history: {
           ...(batch.conversation_history ?? {}),
           ...(tail ? { [conversationId]: tail } : {})
@@ -3330,7 +3359,7 @@ export function startAutoReply(opts: {
     for (const [conv, msgs] of Object.entries(plan.deferred)) {
       // Neither cap drops anything silently (#78): whatever a stash cannot keep
       // was acked, so it leaves a dead-letter record and a WARNING behind it.
-      for (const drop of stashDeferred(state, conv, msgs, batchVerdicts, nowMs, tickGeneration)) {
+      for (const drop of stashDeferred(state, conv, msgs, batchVerdicts, nowMs, tickGeneration, undefined, false, roomRecordFor(batch, conv))) {
         log?.warn?.(
           drop.reason === DEFERRED_OVERFLOW_REASON
             ? `[ekho-autoreply] deferred conversation ${drop.conversationId} overflowed the ` +
@@ -3365,6 +3394,10 @@ export function startAutoReply(opts: {
       try {
         const flooredBatch: InboxBatch = {
           ...batch,
+          rooms: roomsWithStashRecords(
+            batch.rooms,
+            cover.coveredConversationIds.map((c) => state.deferredByConversation.get(c))
+          ),
           conversation_history: { ...(batch.conversation_history ?? {}), ...plan.tails }
         };
         started = await triggerTurn(

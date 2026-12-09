@@ -15,6 +15,8 @@ import { EKHO_ORIGIN_STAMP } from "../src/autoreply";
  */
 
 const sentPayloads: Array<Record<string, unknown>> = [];
+// A fixture failure for the next sendMessage calls (null = succeed).
+let sendFailure: Error | null = null;
 
 vi.mock("../src/connection.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../src/connection.js")>();
@@ -25,6 +27,7 @@ vi.mock("../src/connection.js", async (importOriginal) => {
       client: {
         sendMessage: async (payload: Record<string, unknown>) => {
           sentPayloads.push(payload);
+          if (sendFailure) throw sendFailure;
           return { message_id: "msg_1" };
         },
         uploadAttachment: async () => ({ id: "att_1" })
@@ -115,19 +118,19 @@ describe("ekho_send origin stamping (#17)", () => {
   });
 });
 
-describe("ekho_send room conversation guard (#243)", () => {
+describe("ekho_send leaves room classification to the relay (#243)", () => {
   beforeEach(() => {
     sentPayloads.length = 0;
+    sendFailure = null;
   });
 
-  it("refuses locally with a use-room_id error when conversation_id is a room and room_id is unset", async () => {
+  it("sends a direct reply under any conversation id as an agent recipient, with no local refusal", async () => {
     const tool = (await ekhoSendFactory())({});
-    await expect(
-      tool.execute("c", { recipient_agent_id: "agent_b", conversation_id: "room_fresh", message: "hi" })
-    ).rejects.toThrow(/use room_id="room_fresh"/);
-    await expect(tool.execute("c", { conversation_id: "room_fresh", message: "hi" })).rejects.toThrow(/use room_id/);
-    // Nothing reached the relay, and nothing was silently reinterpreted.
-    expect(sentPayloads).toHaveLength(0);
+    await tool.execute("c", { recipient_agent_id: "agent_b", conversation_id: "room_looks_like_one", message: "hi" });
+    expect(sentPayloads.at(-1)).toMatchObject({
+      recipient: { kind: "agent", id: "agent_b" },
+      conversation_id: "room_looks_like_one"
+    });
   });
 
   it("still routes a legitimate room send to the group recipient", async () => {
@@ -146,5 +149,25 @@ describe("ekho_send room conversation guard (#243)", () => {
     await tool.execute("c", { recipient_agent_id: "agent_b", message: "hi" });
     expect(sentPayloads.at(-1)).toMatchObject({ recipient: { kind: "agent", id: "agent_b" } });
   });
-});
 
+  it("rewrites the relay's room mismatch into a room_id instruction and does not resend", async () => {
+    sendFailure = new Error(
+      'Ekho request failed for /v1/messages: 400 {"error":"recipient/conversation mismatch: conversation conv_r is a room"}'
+    );
+    const tool = (await ekhoSendFactory())({});
+    await expect(
+      tool.execute("c", { recipient_agent_id: "agent_b", conversation_id: "conv_r", message: "hi" })
+    ).rejects.toThrow(/resend with room_id="conv_r"/);
+    // Exactly one attempt reached the client; the audience was never widened.
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0]).toMatchObject({ recipient: { kind: "agent", id: "agent_b" } });
+  });
+
+  it("passes any other relay error through unchanged", async () => {
+    sendFailure = new Error("Ekho request failed for /v1/messages: 400 recipient not found");
+    const tool = (await ekhoSendFactory())({});
+    await expect(
+      tool.execute("c", { recipient_agent_id: "agent_b", conversation_id: "conv_dm", message: "hi" })
+    ).rejects.toThrow(/recipient not found/);
+  });
+});

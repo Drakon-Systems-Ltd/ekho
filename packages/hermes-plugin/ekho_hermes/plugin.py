@@ -20,7 +20,7 @@ import os
 from datetime import datetime, timezone
 
 from .attachments import download_inbox_attachments, upload_paths
-from .autoreply import get_cached_inbox, is_room_conversation_id
+from .autoreply import get_cached_inbox
 from .config import EkhoConfig
 from .connection import ensure_connected, start_autoreply_once
 from .credentials import load_or_create_identity
@@ -207,15 +207,6 @@ def _handle_ekho_send(args: dict, **kw) -> str:
     recipient = str(args.get("recipient_agent_id") or "").strip()
     room_id = str(args.get("room_id") or "").strip()
     message = args.get("message")
-    # A room conversation id with no room_id is ambiguous: a 1:1 send under a
-    # room's conversation is rejected by the relay as a mismatch. Refuse locally
-    # and say what to do rather than guess (#243).
-    if not room_id and is_room_conversation_id(args.get("conversation_id")):
-        cid = str(args.get("conversation_id")).strip()
-        return _tool_error(
-            f'conversation_id "{cid}" is a room: use room_id="{cid}" to reply '
-            "into the room (recipient_agent_id cannot be used with a room conversation)"
-        )
     if not recipient and not room_id:
         return _tool_error(
             "provide recipient_agent_id (an agent id or 'broadcast') or room_id"
@@ -285,6 +276,18 @@ def _handle_ekho_send(args: dict, **kw) -> str:
     try:
         result = conn.client.send_message(payload)
     except Exception as exc:  # noqa: BLE001
+        # The relay, not this plugin, knows whether a conversation is a room.
+        # When it refuses a direct send for that reason, say how to resend.
+        # Never resend here: that would widen the audience from one peer to every
+        # room member without the agent choosing it (#243).
+        if not room_id and "recipient/conversation mismatch" in str(exc):
+            cid = str(payload.get("conversation_id") or "")
+            return _tool_error(
+                f'conversation_id "{cid}" is a room: resend with room_id="{cid}" '
+                "to post into the room (your message goes to every member); "
+                "recipient_agent_id cannot be used with a room conversation. "
+                "Nothing was sent."
+            )
         return _tool_error(f"Ekho send failed: {exc}")
 
     out = {
