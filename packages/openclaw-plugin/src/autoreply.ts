@@ -563,6 +563,10 @@ export interface ReloadHandoffDeposit {
   conversationId: string;
   message: unknown;
   firstDeferredAtMs: number | null;
+  /** The relay's room record the message was received under, so the successor
+   *  frames the replay as a room reply even if its own first poll lists no
+   *  room for the conversation. Reply framing only; optional (#243). */
+  room?: { id: string; name: string };
 }
 
 /** The verdict describing THIS message object.
@@ -2595,6 +2599,9 @@ export function startAutoReply(opts: {
   // Messages the tick in flight has acked (or is acking) but not yet handed to
   // a turn or the stash. In that window they exist only in this tick's memory.
   let unhanded: InboxMessage[] = [];
+  // The tick's room records, kept beside `unhanded` so an in-flight hand-off
+  // keeps the room framing its messages were received under (#243).
+  let unhandedRooms: Array<{ id: string; name: string }> | undefined;
   // Stashed conversations the turn in flight may be delivering. They stay in
   // the stash until that turn's spawn is decided and are the turn's, not
   // stop()'s, only until then: the exemption ends the moment the spawn result
@@ -2610,7 +2617,9 @@ export function startAutoReply(opts: {
     const handoff: ReloadHandoffDeposit[] = [];
     if (unhanded.length > 0) {
       const msgs = unhanded;
+      const msgRooms = unhandedRooms;
       unhanded = [];
+      unhandedRooms = undefined;
       try {
         deadLetterDeferred(msgs, INFLIGHT_LOOP_STOPPED_REASON);
       } catch (err) {
@@ -2618,11 +2627,14 @@ export function startAutoReply(opts: {
         quietly("warn", `[ekho-autoreply] in-flight dead-letter step failed at stop: ${describeError(err)}`);
       }
       for (const m of msgs) {
+        const conversationId = typeof m?.conversation_id === "string" ? m.conversation_id : "";
+        const room = roomRecordFor({ rooms: msgRooms }, conversationId);
         handoff.push({
           reason: INFLIGHT_LOOP_STOPPED_REASON,
-          conversationId: typeof m?.conversation_id === "string" ? m.conversation_id : "",
+          conversationId,
           message: m,
-          firstDeferredAtMs: null
+          firstDeferredAtMs: null,
+          ...(room ? { room } : {})
         });
       }
       quietly(
@@ -2649,7 +2661,8 @@ export function startAutoReply(opts: {
           reason: DEFERRED_LOOP_STOPPED_REASON,
           conversationId: conv,
           message: e.message,
-          firstDeferredAtMs: stash.firstDeferredAtMs
+          firstDeferredAtMs: stash.firstDeferredAtMs,
+          ...(stash.room ? { room: { id: stash.room.id, name: stash.room.name } } : {})
         });
       }
       quietly(
@@ -2779,7 +2792,14 @@ export function startAutoReply(opts: {
     }
     const admitted = new Map<
       string,
-      { messages: InboxMessage[]; verdicts: Record<HeldKey, VerifyResult | null>; firstAt: number; inflight: boolean }
+      {
+        messages: InboxMessage[];
+        verdicts: Record<HeldKey, VerifyResult | null>;
+        firstAt: number;
+        inflight: boolean;
+        /** A room record carried by the depositor (validated), reply framing only. */
+        carriedRoom?: { id: string; name: string };
+      }
     >();
     const withheld: Array<{ message: unknown; reason: string; keyId?: string | null }> = [];
     const duplicates: Array<{ message: unknown; reason: string }> = [];
@@ -2935,6 +2955,18 @@ export function startAutoReply(opts: {
         const deferredAt =
           typeof carried === "number" && Number.isFinite(carried) && carried <= nowMs ? carried : null;
         const group = admitted.get(m.conversation_id) ?? { messages: [], verdicts: {}, firstAt: nowMs, inflight: false };
+        // A carried room record is untrusted: only for this conversation, and
+        // never a name with a control character or line break, or an absurd length
+        // (it is written into the prompt).
+        const carriedRoom = (entry as { room?: unknown } | null | undefined)?.room as { id?: unknown; name?: unknown } | undefined;
+        if (
+          !group.carriedRoom && carriedRoom && typeof carriedRoom === "object" &&
+          carriedRoom.id === m.conversation_id &&
+          typeof carriedRoom.name === "string" && carriedRoom.name !== "" && carriedRoom.name.length <= 512 &&
+          !/[\p{Cc}\u2028\u2029]/u.test(carriedRoom.name)
+        ) {
+          group.carriedRoom = { id: m.conversation_id, name: carriedRoom.name };
+        }
         group.messages.push(m);
         group.verdicts[key] = v;
         // Never floor-tried (acked in flight when the predecessor stopped):
@@ -2976,7 +3008,7 @@ export function startAutoReply(opts: {
         // the overrun clock runs from the ORIGINAL deferral, not from the
         // reload — unless something in it never had a floor attempt.
         const pushedOut = new Set<InboxMessage>();
-        for (const drop of stashDeferred(state, conv, group.messages, group.verdicts, nowMs, tickGeneration, group.firstAt, group.inflight, roomRecordFor(batch, conv))) {
+        for (const drop of stashDeferred(state, conv, group.messages, group.verdicts, nowMs, tickGeneration, group.firstAt, group.inflight, roomRecordFor(batch, conv) ?? group.carriedRoom)) {
           quietly(
             "warn",
             `[ekho-autoreply] re-admitted conversation ${drop.conversationId} hit a stash cap (${drop.reason}) — ` +
@@ -3323,6 +3355,7 @@ export function startAutoReply(opts: {
     // From the ack on, `kept` lives only in this tick until a turn or the
     // stash takes it; a stop() in that window dead-letters it (flushOnStop).
     unhanded = kept;
+    unhandedRooms = batch.rooms;
     // ACK BEFORE the turn (Part C, rule 2 — at-most-once auto-reply). A slow or
     // crashed turn can never cause a redelivery that re-triggers us.
     if (ackAll.length > 0) {
@@ -3378,6 +3411,7 @@ export function startAutoReply(opts: {
     // Every kept message is now in the stash or in `cover`, whose turn is
     // spawned below without another await.
     unhanded = [];
+    unhandedRooms = undefined;
 
     if (plan.floored.length > 0) {
       if (cover.coveredConversationIds.length > 0) {
@@ -3471,6 +3505,7 @@ export function startAutoReply(opts: {
     } finally {
       tickRunning = false;
       unhanded = [];
+      unhandedRooms = undefined;
       covering = new Set();
       // Safety net: stop() already flushed, and a stopped tick adds nothing,
       // so this is normally a no-op.

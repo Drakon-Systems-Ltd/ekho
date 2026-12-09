@@ -295,6 +295,8 @@ export interface ReloadHandoffEntry {
   message: unknown;
   /** When the message was first deferred to a floor holder; null if never. */
   firstDeferredAtMs: number | null;
+  /** The room record the message was received under; reply framing only. Optional. */
+  room?: { id: string; name: string };
   depositedAtMs: number;
 }
 
@@ -345,7 +347,20 @@ function readHandoffEntry(e: unknown): ReloadHandoffEntry | null {
       typeof fromEpoch === "number" && Number.isFinite(fromEpoch) &&
       typeof conversationId === "string" &&
       typeof depositedAtMs === "number" && Number.isFinite(depositedAtMs);
-    return ok ? { owner, agentId, fromGeneration, fromEpoch, reason, conversationId, message, firstDeferredAtMs, depositedAtMs } : null;
+    if (!ok) return null;
+    const entry: ReloadHandoffEntry = { owner, agentId, fromGeneration, fromEpoch, reason, conversationId, message, firstDeferredAtMs, depositedAtMs };
+    // A missing or malformed room drops the record, never the entry. Read once,
+    // in its own guard, so a throwing accessor costs only the record.
+    try {
+      const r = (e as { room?: unknown }).room as { id?: unknown; name?: unknown } | undefined;
+      if (r && typeof r === "object") {
+        const { id, name } = r;
+        if (typeof id === "string" && id !== "" && typeof name === "string" && name !== "") entry.room = { id, name };
+      }
+    } catch {
+      /* record dropped, entry kept */
+    }
+    return entry;
   } catch {
     return null;
   }

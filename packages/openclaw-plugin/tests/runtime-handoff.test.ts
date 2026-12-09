@@ -96,6 +96,39 @@ describe("reload hand-off store (#111)", () => {
     expect(takeReloadHandoff("agent_x", "conn-a", newer, newer, NOW).taken).toHaveLength(1);
   });
 
+  it("carries a room record through deposit and take as a fresh copy; a malformed one is dropped and the entry kept (#243)", () => {
+    const { older, newer } = holders();
+    const room = { id: "c", name: "Ops room" };
+    const bad: unknown[] = [
+      { id: "c" },
+      { id: "", name: "x" },
+      { id: "c", name: 7 },
+      "c",
+      7,
+      null,
+      Object.defineProperty({}, "id", {
+        get() {
+          throw new Error("boom");
+        },
+        enumerable: true
+      })
+    ];
+    depositReloadHandoff(
+      [
+        entry({ fromGeneration: older, room, message: { message_id: "good", conversation_id: "c" } }),
+        ...bad.map((r, i) =>
+          entry({ fromGeneration: older, room: r as never, message: { message_id: `bad${i}`, conversation_id: "c" } })
+        )
+      ],
+      NOW
+    );
+    const { taken } = takeReloadHandoff("agent_x", "conn-a", newer, newer, NOW);
+    expect(taken).toHaveLength(1 + bad.length); // no entry lost to a bad record
+    expect(taken[0].room).toEqual(room);
+    expect(taken[0].room).not.toBe(room);
+    for (const t of taken.slice(1)) expect("room" in t).toBe(false);
+  });
+
   it("bounds what it holds per agent, oldest out first, and reports each drop", () => {
     const { older } = holders();
     const many = Array.from({ length: RELOAD_HANDOFF_CAP + 3 }, (_, i) =>
