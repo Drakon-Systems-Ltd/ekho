@@ -257,6 +257,35 @@ describe("bounded peer delegation", () => {
     expect(p).not.toContain('recipient_agent_id="agent_jarvis"');
   });
 
+  it("frames a room message with room_id even when the room is missing from the cached room list (#243)", () => {
+    const m = msg({
+      sender_kind: "agent",
+      sender_agent_id: "agent_jarvis",
+      conversation_id: "room_fresh",
+      body: { text: "opened this a minute ago" }
+    });
+    for (const rooms of [undefined, [], [{ id: "room_other", name: "Older room" }]]) {
+      const batch: any = {
+        messages: [m],
+        operator_trusted: false,
+        roster: [{ agent_id: "agent_jarvis", display_name: "Jarvis" }],
+        ...(rooms ? { rooms } : {})
+      };
+      const p = buildPrompt([m], batch);
+      expect(p).toContain('room_id="room_fresh"');
+      expect(p).toContain("goes to every member");
+      // Never the 1:1 framing the relay rejects for a room conversation.
+      expect(p).not.toContain('recipient_agent_id="agent_jarvis", conversation_id="room_fresh"');
+    }
+  });
+
+  it("keeps the 1:1 framing for a direct (non-room) conversation (#243)", () => {
+    const m = msg({ sender_kind: "agent", sender_agent_id: "agent_jarvis", conversation_id: "conv_dm", body: { text: "hi" } });
+    const p = buildPrompt([m], { messages: [m], operator_trusted: false, roster: [], rooms: [] } as any);
+    expect(p).toContain('recipient_agent_id="agent_jarvis", conversation_id="conv_dm"');
+    expect(p).not.toContain("room_id=");
+  });
+
   it("surfaces the open-a-room doctrine line when teammates are present", () => {
     const m = msg({ sender_kind: "agent", sender_agent_id: "agent_jarvis", body: { text: "let's keep going" } });
     const batch: any = { messages: [m], operator_trusted: false, roster: [] };

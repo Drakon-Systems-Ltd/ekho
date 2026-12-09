@@ -1863,6 +1863,11 @@ function budgetNote(turn: number, budget: number, remaining: number, reenergised
   );
 }
 
+/** True when a conversation id names a topic room (the relay mints them as "room_…"). */
+export function isRoomConversationId(id: unknown): boolean {
+  return typeof id === "string" && id.trim().startsWith("room_");
+}
+
 export function buildPrompt(
   messages: InboxMessage[],
   batch: InboxBatch,
@@ -1956,9 +1961,16 @@ export function buildPrompt(
     }
     // A room message: replying goes to the whole room (recipient is the room),
     // so point the agent at ekho_send with room_id rather than a 1:1 reply.
+    // A room id is minted relay-side as "room_…", so the prefix alone proves a
+    // room even when the cached room list predates it (a room created after the
+    // last fetch). Never fall back to the 1:1 framing for one: the relay rejects
+    // that as a recipient/conversation mismatch (#243).
     const roomName = roomNames.get(m.conversation_id);
+    const isRoom = isRoomConversationId(m.conversation_id);
     const replyVia = roomName
       ? `reply into the room "${roomName}" with ekho_send using room_id="${m.conversation_id}" (your reply goes to every member)`
+      : isRoom
+      ? `reply into this room with ekho_send using room_id="${m.conversation_id}" (your reply goes to every member)`
       : `reply with ekho_send using recipient_agent_id="${m.sender_agent_id}", conversation_id="${m.conversation_id}"`;
     // Body is fenced with the per-turn token AND every line is indented, so no
     // line the sender submits can appear at column 0 where the plugin's own

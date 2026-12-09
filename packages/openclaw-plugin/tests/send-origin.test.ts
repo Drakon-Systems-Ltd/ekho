@@ -114,3 +114,37 @@ describe("ekho_send origin stamping (#17)", () => {
     expect(tool.parameters).toBeTruthy();
   });
 });
+
+describe("ekho_send room conversation guard (#243)", () => {
+  beforeEach(() => {
+    sentPayloads.length = 0;
+  });
+
+  it("refuses locally with a use-room_id error when conversation_id is a room and room_id is unset", async () => {
+    const tool = (await ekhoSendFactory())({});
+    await expect(
+      tool.execute("c", { recipient_agent_id: "agent_b", conversation_id: "room_fresh", message: "hi" })
+    ).rejects.toThrow(/use room_id="room_fresh"/);
+    await expect(tool.execute("c", { conversation_id: "room_fresh", message: "hi" })).rejects.toThrow(/use room_id/);
+    // Nothing reached the relay, and nothing was silently reinterpreted.
+    expect(sentPayloads).toHaveLength(0);
+  });
+
+  it("still routes a legitimate room send to the group recipient", async () => {
+    const tool = (await ekhoSendFactory())({});
+    await tool.execute("c", { room_id: "room_fresh", message: "into the room" });
+    expect(sentPayloads.at(-1)).toMatchObject({
+      recipient: { kind: "group", id: "room_fresh" },
+      conversation_id: "room_fresh"
+    });
+  });
+
+  it("leaves DMs (agent recipient, plain or no conversation_id) unchanged", async () => {
+    const tool = (await ekhoSendFactory())({});
+    await tool.execute("c", { recipient_agent_id: "agent_b", conversation_id: "conv_dm", message: "hi" });
+    expect(sentPayloads.at(-1)).toMatchObject({ recipient: { kind: "agent", id: "agent_b" }, conversation_id: "conv_dm" });
+    await tool.execute("c", { recipient_agent_id: "agent_b", message: "hi" });
+    expect(sentPayloads.at(-1)).toMatchObject({ recipient: { kind: "agent", id: "agent_b" } });
+  });
+});
+

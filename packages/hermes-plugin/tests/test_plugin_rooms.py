@@ -94,6 +94,33 @@ def test_send_with_room_id_targets_group(relay_env, monkeypatch):
     assert conn.client.sent["conversation_id"] == "room_new"
 
 
+def test_send_refuses_room_conversation_without_room_id(relay_env, monkeypatch):
+    # #243: ambiguous args are refused locally with a clear "use room_id" error,
+    # never reinterpreted and never sent to the relay.
+    conn = _FakeConn()
+    monkeypatch.setattr(plugin, "ensure_connected", lambda config: conn)
+    for args in (
+        {"recipient_agent_id": "agent_b", "conversation_id": "room_fresh", "message": "hi"},
+        {"conversation_id": "room_fresh", "message": "hi"},
+    ):
+        out = json.loads(plugin._handle_ekho_send(dict(args)))
+        assert "use room_id=\"room_fresh\"" in out["error"]
+    assert conn.client.sent is None
+
+
+def test_send_direct_message_unchanged_by_room_guard(relay_env, monkeypatch):
+    conn = _FakeConn()
+    monkeypatch.setattr(plugin, "ensure_connected", lambda config: conn)
+    out = json.loads(
+        plugin._handle_ekho_send(
+            {"recipient_agent_id": "agent_b", "conversation_id": "conv_dm", "message": "hi"}
+        )
+    )
+    assert out["sent"] is True
+    assert conn.client.sent["recipient"] == {"kind": "agent", "id": "agent_b"}
+    assert conn.client.sent["conversation_id"] == "conv_dm"
+
+
 def test_send_requires_a_target(relay_env, monkeypatch):
     monkeypatch.setattr(plugin, "ensure_connected", lambda config: _FakeConn())
     out = json.loads(plugin._handle_ekho_send({"message": "to nobody"}))

@@ -1485,6 +1485,11 @@ def _budget_note(turn: int, budget: int, remaining: int, reenergised: bool) -> s
     )
 
 
+def is_room_conversation_id(conversation_id: Any) -> bool:
+    """True when a conversation id names a topic room (the relay mints "room_...")."""
+    return isinstance(conversation_id, str) and conversation_id.strip().startswith("room_")
+
+
 def build_prompt(
     messages: Sequence[Any],
     operator_trusted: bool,
@@ -1603,10 +1608,18 @@ def build_prompt(
             annotated_convs.add(conv)
         # A room message: replying goes to the whole room (recipient is the
         # room), so point the agent at ekho_send with room_id, not a 1:1 reply.
+        # A room id is minted relay-side as "room_...", so the prefix alone proves
+        # a room even when the cached room list predates it. Never fall back to
+        # the 1:1 framing for one: the relay rejects it as a mismatch (#243).
         room_name = room_names.get(conv)
         if room_name:
             reply_via = (
                 f'reply into the room "{room_name}" with ekho_send using '
+                f'room_id="{conv}" (your reply goes to every member)'
+            )
+        elif is_room_conversation_id(conv):
+            reply_via = (
+                f'reply into this room with ekho_send using '
                 f'room_id="{conv}" (your reply goes to every member)'
             )
         else:

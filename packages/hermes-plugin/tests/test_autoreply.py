@@ -847,6 +847,33 @@ def test_build_prompt_frames_room_message_as_reply_to_room():
     assert 'recipient_agent_id="agent_jarvis"' not in prompt
 
 
+def test_build_prompt_frames_unknown_room_with_room_id_not_one_to_one():
+    # #243: a room created after the last rooms fetch is absent from the cache.
+    peer = _msg(
+        sender_kind="agent",
+        sender_agent_id="agent_jarvis",
+        conversation_id="room_fresh",
+        body={"text": "opened this a minute ago"},
+    )
+    for rooms in (None, [], [{"id": "room_other", "name": "Older room"}]):
+        prompt = build_prompt([peer], operator_trusted=False, rooms=rooms)
+        assert 'room_id="room_fresh"' in prompt
+        assert "goes to every member" in prompt
+        assert 'recipient_agent_id="agent_jarvis", conversation_id="room_fresh"' not in prompt
+
+
+def test_build_prompt_keeps_one_to_one_framing_for_direct_conversation():
+    peer = _msg(
+        sender_kind="agent",
+        sender_agent_id="agent_jarvis",
+        conversation_id="conv_dm",
+        body={"text": "hi"},
+    )
+    prompt = build_prompt([peer], operator_trusted=False, rooms=[])
+    assert 'recipient_agent_id="agent_jarvis", conversation_id="conv_dm"' in prompt
+    assert "room_id=" not in prompt
+
+
 def test_plan_floor_turn_agent_responds_only_to_granted_conversations():
     # The floor serializes AGENT-to-agent turns.
     kept = [_msg(conversation_id="c1", sender_kind="agent", sender_agent_id="jarvis"),

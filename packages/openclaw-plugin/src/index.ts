@@ -18,7 +18,7 @@ import {
   type EkhoPluginConfig
 } from "./connection.js";
 import { registerModelCallHooks } from "./model-call-hooks.js";
-import { boundedChildMessageIds, CHILD_MESSAGE_IDS_ENV, effectiveConversationBudget, getCachedInbox, normalizeTurnBudget } from "./autoreply.js";
+import { boundedChildMessageIds, CHILD_MESSAGE_IDS_ENV, effectiveConversationBudget, getCachedInbox, isRoomConversationId, normalizeTurnBudget } from "./autoreply.js";
 import { buildSendMetadata, resolveOriginSessionId } from "./origin.js";
 import { buildSignedSendFields } from "./verification.js";
 import { inboxMessageView } from "./inbox-trust.js";
@@ -157,6 +157,14 @@ async function executeEkhoSend(
   originSessionId?: string
 ) {
   const roomId = typeof room_id === "string" ? room_id.trim() : "";
+  // A room conversation id with no room_id is ambiguous: a 1:1 send under a
+  // room's conversation is rejected by the relay as a recipient/conversation
+  // mismatch. Refuse locally and say what to do rather than guess (#243).
+  if (!roomId && isRoomConversationId(conversation_id)) {
+    throw new Error(
+      `conversation_id "${conversation_id}" is a room: use room_id="${String(conversation_id).trim()}" to reply into the room (recipient_agent_id cannot be used with a room conversation)`
+    );
+  }
   if (!roomId && !recipient_agent_id) {
     throw new Error("provide recipient_agent_id (an agent id or 'broadcast') or room_id");
   }
