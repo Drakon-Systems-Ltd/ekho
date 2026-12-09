@@ -135,6 +135,15 @@ export class EkhoAgentClient {
     return this.request<{ key_id: string }>("POST", "/v1/identity-key", { public_key: publicKey });
   }
 
+  /**
+   * Acknowledge receipt of messages. Resolving means the relay answered 200;
+   * a non-OK response throws. `updated` counts this caller's own delivery rows
+   * that this request moved to `acked`. It does not say which ids: an id that
+   * was already acked, is another agent's, or is unknown adds zero. Treat it as
+   * "the ack request that carried this id resolved", not a per-id proof.
+   * Recipient reports (`reportDeliveryPhases`) are recorded whether or not the
+   * delivery was acked.
+   */
   ackMessages(acks: Array<{ message_id: string; status: "received"; received_at: string }>) {
     return this.request<{ updated: number }>("POST", "/v1/acks", { acks });
   }

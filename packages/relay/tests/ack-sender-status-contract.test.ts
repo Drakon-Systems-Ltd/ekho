@@ -108,12 +108,12 @@ describe("#111 ack and recipient-report sender-status contract", () => {
   });
 
   it("T5: openapi.yaml states what `updated` and the recipient-reported fields mean", () => {
-    const yaml = fs.readFileSync(path.join(__dirname, "..", "..", "..", "openapi.yaml"), "utf8").replace(/\s+/g, " ");
+    const yaml = fs.readFileSync(path.join(__dirname, "..", "..", "..", "openapi.yaml"), "utf8").replace(/\s+/g, " ").toLowerCase();
     expect(yaml).toContain("a count of this caller's own delivery rows that this request moved to `acked`");
     expect(yaml).toContain("does not say which ids");
     expect(yaml).toContain("a 200 means every listed id that is the caller's own delivery is now `acked`");
     expect(yaml).toContain("recipient-reported, first write wins");
     expect(yaml).toContain("whether or not the delivery was acked");
-    expect(yaml).toContain("Absence does not prove a turn ran");
+    expect(yaml).toContain("absence does not prove a turn ran");
   });
 });

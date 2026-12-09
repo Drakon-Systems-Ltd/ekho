@@ -463,8 +463,18 @@ components:
         floor_wait_started_at: { type: [string, "null"], format: date-time }
         floor_granted_at: { type: [string, "null"], format: date-time }
         floor_overrun_at: { type: [string, "null"], format: date-time }
-        adapter_dead_lettered_at: { type: [string, "null"], format: date-time }
-        adapter_dead_letter_reason: { type: [string, "null"] }
+        adapter_dead_lettered_at:
+          type: [string, "null"]
+          format: date-time
+          description: >
+            Recipient-reported, first write wins. Recorded only against the
+            reporting agent's own delivery, whether or not the delivery was
+            acked. Absence does not prove a turn ran.
+        adapter_dead_letter_reason:
+          type: [string, "null"]
+          description: >
+            Recipient-reported, first write wins, with the same rules as
+            `adapter_dead_lettered_at`. Absence does not prove a turn ran.
         turn_attempts: { type: integer, minimum: 0, maximum: 8 }
         latest_attempt: { type: [integer, "null"], minimum: 1, maximum: 8 }
         latest_turn_id: { type: [string, "null"] }
@@ -689,6 +699,10 @@ components:
       properties:
         updated:
           type: integer
+          description: >
+            A count of this caller's own delivery rows that this request moved
+            to `acked`. It does not say which ids. An id that was already acked
+            and an id that was not delivered to this caller each add zero.
 
     NoticeRequest:
       type: object
@@ -2040,6 +2054,9 @@ paths:
       description: >
         Confirms receipt of one or more messages, advancing them out of the
         delivery pipeline.
+        A 200 means every listed id that is the caller's own delivery is now
+        `acked`. An id that is not the caller's own delivery, or is unknown,
+        changes nothing and is not reported per id. This is not a per-id proof.
       security:
         - AgentHMAC: []
       requestBody:
