@@ -136,7 +136,7 @@ export class EkhoAgentClient {
   }
 
   /**
-   * Acknowledge receipt of messages. Resolving means the relay answered 200;
+   * Acknowledge receipt of messages. Resolving means the relay returned a success status;
    * a non-OK response throws. `updated` counts this caller's own delivery rows
    * that this request moved to `acked`. It does not say which ids: an id that
    * was already acked, is another agent's, or is unknown adds zero. Treat it as

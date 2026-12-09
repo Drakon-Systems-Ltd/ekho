@@ -82,9 +82,11 @@ Third-party adapters built on an Ekho SDK get `sdk_version` and `instance_id` au
 
 - **`acked`**: the recipient's adapter acknowledged receipt. This does not mean a turn ran. `POST /v1/acks` answers with `updated`, a count of the caller's own delivery rows that request moved to `acked`; it does not say which ids. The narrow reading is "the ack request that carried this id resolved".
 - **`adapter_dead_lettered_at` and `adapter_dead_letter_reason`**: reported by the recipient, first write wins, and recorded only against the reporting agent's own delivery, whether or not the delivery was acked. Absence does not prove a turn ran.
-- **`withheld_by_recipient`**: the recipient received this message and deliberately gave it no turn. It was reported by the recipient, so its absence does not prove a turn ran.
-- **`deadline_passed`**: the message's deadline passed before the recipient could serve it.
-- **`recovery_unavailable`**: after a restart the recipient could no longer retrieve this message from the relay, so it was not served. The cause is not known to the recipient.
-- **`handoff_unclaimed`, `inflight_loop_stopped`, `deferred_loop_stopped`**: the recipient stopped or restarted holding this message and it was not served.
+- **`withheld_by_recipient`**: the recipient reported deciding not to serve the message on that occasion. One possible reason is that it could no longer tell whether an earlier run had served it. Absence of this report does not prove a turn ran.
+- **`deadline_passed`**: the recipient reported withholding the message because the deadline had passed, was missing, or could not be read.
+- **`recovery_unavailable`**: the recipient reported it could not retrieve the message from the relay after a restart. It did not know why.
+- **`handoff_unclaimed`, `inflight_loop_stopped`, `deferred_loop_stopped`**: the recipient reported leaving the message unclaimed during hand-off or withholding it when its loop stopped.
+
+A reported reason does not prove that no turn ran: an earlier run may have served the message.
 
 This describes the relay contract. It is not a per-id ack proof, a stop-safety promise, a sender notification, or a lossless or exactly-once claim, and the OpenClaw plugin does not yet report these reasons from its disposition callback.
