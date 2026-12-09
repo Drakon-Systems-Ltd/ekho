@@ -4,6 +4,9 @@ All notable changes to Ekho are documented here.
 
 ## [Unreleased]
 
+### Documentation
+- **README: the served-evidence floor is process-wide and ends only with the gateway process (refs #198).** The "Reloads and held-back messages" section now states its reach (every connection and agent in the process) and its duration (until the gateway restarts). No code change.
+
 ## [0.9.1] - 2026-12-07
 
 Version kept in step with the relay: 0.9.1 changes the OpenClaw plugin only. The reload hand-off warning now counts unreadable hand-off entries (part of #198, PR #230). No relay upgrade is needed for this change. Full project changelog: <https://github.com/Drakon-Systems-Ltd/ekho/blob/main/CHANGELOG.md>.

@@ -384,6 +384,18 @@ re-admits each one on its own terms:
   signatures per connection, about a day). Once it has dropped a record newer
   than the copy that left a message, that message is withheld as
   `served_evidence_lost` instead of being re-admitted on missing evidence.
+  Two cases are wider than the one connection. The ledger remembers at most 64
+  connection identities per gateway process; when one is pushed out, its
+  newest epoch is kept as a process-wide floor, and which connection it
+  belonged to is not remembered, so the floor applies to every connection and
+  every agent in the process. A ledger record that cannot be read at all marks
+  the evidence it covered as lost outright: nothing can show that an earlier
+  copy's message was not already served. While a floor stands, hand-offs left
+  by an earlier copy than the floor's epoch are withheld, on every connection
+  in that process: lost key evidence withholds every such hand-off, lost
+  signature-nonce evidence the signed ones. The floor is held in process
+  memory only. Nothing lowers or clears it while the gateway runs; it ends
+  when the gateway process restarts.
 - Several old copies can leave the same message: one stopped two reloads
   earlier, and the copy after it, which queued the message but stopped before
   serving it. They are decided once, as one message, on the newest copy's
