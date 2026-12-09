@@ -146,9 +146,25 @@ interface EkhoSendParams {
   attachment_paths?: string[];
 }
 
-/** True when the relay refused a direct send because the conversation is a room. */
-function isRoomMismatchError(err: unknown): boolean {
-  return err instanceof Error && err.message.includes("recipient/conversation mismatch");
+/** True only for the relay's own room-mismatch answer to THIS send: a 400 whose
+ *  error text starts with `recipient/conversation mismatch` and names the
+ *  conversation id that was sent. The SDK client throws
+ *  `Ekho request failed for <route>: <status> <body>`; anything else (an
+ *  extension's 403 denial, another conversation's mismatch) is not a match. */
+function isRoomMismatchError(err: unknown, conversationId: string): boolean {
+  if (!(err instanceof Error)) return false;
+  const m = /^Ekho request failed for \S+: (\d{3}) ([\s\S]*)$/.exec(err.message);
+  if (!m || m[1] !== "400") return false;
+  try {
+    const text = (JSON.parse(m[2] as string) as { error?: unknown } | null)?.error;
+    return (
+      typeof text === "string" &&
+      text.startsWith("recipient/conversation mismatch") &&
+      text.includes(`conversation ${conversationId} `)
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -242,10 +258,11 @@ async function executeEkhoSend(
     // it rejects a direct send for that reason, say how to resend. Never resend
     // here: that would widen the audience from one peer to every room member
     // without the agent choosing it (#243).
-    if (!roomId && isRoomMismatchError(err)) {
+    if (!roomId && conversationId && isRoomMismatchError(err, conversationId)) {
       throw new Error(
-        `conversation_id "${conversationId}" is a room: resend with room_id="${conversationId}" to post into the room ` +
-          "(your message goes to every member); recipient_agent_id cannot be used with a room conversation. Nothing was sent."
+        `conversation_id "${conversationId}" is a room, and a direct message cannot be sent into it. ` +
+          `If you are a member, resend with room_id="${conversationId}"; the message then goes to every member. ` +
+          "The message was not delivered."
       );
     }
     throw err;

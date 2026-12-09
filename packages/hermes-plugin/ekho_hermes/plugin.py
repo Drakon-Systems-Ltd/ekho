@@ -202,6 +202,24 @@ def resolve_origin_session_id(kwargs: dict) -> str:
     return ""
 
 
+def _is_room_mismatch(exc: Exception, conversation_id: str) -> bool:
+    """True only for the relay's own room-mismatch answer to THIS send: a 400
+    whose ``error`` text starts with ``recipient/conversation mismatch`` and names
+    the conversation id that was sent. Anything else (an extension's 403 denial,
+    another conversation's mismatch) is not a match."""
+    if getattr(exc, "status_code", None) != 400:
+        return False
+    try:
+        text = json.loads(getattr(exc, "body", "") or "").get("error")
+    except (ValueError, AttributeError):
+        return False
+    return (
+        isinstance(text, str)
+        and text.startswith("recipient/conversation mismatch")
+        and f"conversation {conversation_id} " in text
+    )
+
+
 def _handle_ekho_send(args: dict, **kw) -> str:
     """ekho_send handler. Signature matches Hermes: ``(args, **kw) -> str``."""
     recipient = str(args.get("recipient_agent_id") or "").strip()
@@ -280,13 +298,13 @@ def _handle_ekho_send(args: dict, **kw) -> str:
         # When it refuses a direct send for that reason, say how to resend.
         # Never resend here: that would widen the audience from one peer to every
         # room member without the agent choosing it (#243).
-        if not room_id and "recipient/conversation mismatch" in str(exc):
-            cid = str(payload.get("conversation_id") or "")
+        cid = str(payload.get("conversation_id") or "")
+        if not room_id and cid and _is_room_mismatch(exc, cid):
             return _tool_error(
-                f'conversation_id "{cid}" is a room: resend with room_id="{cid}" '
-                "to post into the room (your message goes to every member); "
-                "recipient_agent_id cannot be used with a room conversation. "
-                "Nothing was sent."
+                f'conversation_id "{cid}" is a room, and a direct message cannot be '
+                f'sent into it. If you are a member, resend with room_id="{cid}"; '
+                "the message then goes to every member. "
+                "The message was not delivered."
             )
         return _tool_error(f"Ekho send failed: {exc}")
 

@@ -3548,3 +3548,30 @@ def test_stash_replacement_after_seen_cache_eviction_keeps_both(tmp_path):
                               dead_letter_path=str(dl))["spawned"] == 1
     assert "first: ship it" in prompts[0]
     assert "second: wire the funds" in prompts[0]
+
+
+def test_room_name_with_line_break_renders_on_one_line_and_keeps_room_framing():
+    # #243: the room id decides the framing; the name is only a label.
+    peer = _msg(sender_kind="agent", sender_agent_id="agent_jarvis", conversation_id="conv_r",
+                body={"text": "hello room"})
+    rooms = [{"id": "conv_r", "name": "Ops\nroom\u2028\u2029two"}]
+    prompt = build_prompt([peer], operator_trusted=False, rooms=rooms)
+    assert 'room_id="conv_r"' in prompt
+    assert 'reply into the room "Ops room two" with ekho_send' in prompt
+    assert "Ops\nroom" not in prompt
+
+
+def test_room_label_is_trimmed_and_cut_to_the_relay_limit():
+    assert autoreply.room_label("  x" + "y" * 200) == ("x" + "y" * 200)[:120]
+    assert autoreply.room_label(None) == ""
+    assert autoreply.room_label(7) == ""
+    assert autoreply.room_label("\n\t") == ""
+
+
+def test_room_record_without_a_usable_name_still_frames_by_room_id():
+    peer = _msg(sender_kind="agent", sender_agent_id="agent_jarvis", conversation_id="conv_r",
+                body={"text": "hi"})
+    for name in (None, 5, "", "\n"):
+        prompt = build_prompt([peer], operator_trusted=False, rooms=[{"id": "conv_r", "name": name}])
+        assert 'reply into the room with ekho_send using room_id="conv_r"' in prompt
+        assert "recipient_agent_id" not in prompt.split("• From", 1)[1].split("«", 1)[0]

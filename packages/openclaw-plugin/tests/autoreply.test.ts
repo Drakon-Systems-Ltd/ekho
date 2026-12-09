@@ -19,6 +19,7 @@ import {
   recordVerifications,
   stashDeferred,
   roomRecordFor,
+  roomLabel,
   roomsWithStashRecords,
   stashVerdicts,
   heldKey,
@@ -257,6 +258,30 @@ describe("bounded peer delegation", () => {
     expect(p).toContain("goes to every member");
     // It should NOT fall back to the 1:1 recipient framing for a room message.
     expect(p).not.toContain('recipient_agent_id="agent_jarvis"');
+  });
+
+  it("renders a room name with line breaks on one line, keeping the room framing (#243)", () => {
+    const m = msg({ sender_kind: "agent", sender_agent_id: "agent_jarvis", conversation_id: "room_42", body: { text: "hi" } });
+    const batch: any = { messages: [m], operator_trusted: false, roster: [], rooms: [{ id: "room_42", name: "Ops\nroom\u2028\u2029two" }] };
+    const p = buildPrompt([m], batch);
+    expect(p).toContain('reply into the room "Ops room two" with ekho_send using room_id="room_42"');
+    expect(p).not.toMatch(/Ops[\n\u2028\u2029]/);
+  });
+
+  it("a room record with no usable name still frames by room id, without a name (#243)", () => {
+    const m = msg({ sender_kind: "agent", sender_agent_id: "agent_jarvis", conversation_id: "room_42", body: { text: "hi" } });
+    for (const name of [undefined, 5, "", "\n"]) {
+      const batch: any = { messages: [m], operator_trusted: false, roster: [], rooms: [{ id: "room_42", name }] };
+      const p = buildPrompt([m], batch);
+      expect(p).toContain('reply into the room with ekho_send using room_id="room_42"');
+      expect(p).not.toContain('recipient_agent_id="agent_jarvis"');
+    }
+  });
+
+  it("roomLabel trims and cuts to the relay's 120-character limit (#243)", () => {
+    expect(roomLabel(`  x${"y".repeat(200)}`)).toBe(`x${"y".repeat(200)}`.slice(0, 120));
+    expect(roomLabel(undefined)).toBe("");
+    expect(roomLabel(7)).toBe("");
   });
 
   it("frames a direct thread 1:1 whatever its conversation id looks like, with or without a rooms list (#243)", () => {

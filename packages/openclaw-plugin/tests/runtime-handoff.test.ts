@@ -100,9 +100,7 @@ describe("reload hand-off store (#111)", () => {
     const { older, newer } = holders();
     const room = { id: "c", name: "Ops room" };
     const bad: unknown[] = [
-      { id: "c" },
       { id: "", name: "x" },
-      { id: "c", name: 7 },
       "c",
       7,
       null,
@@ -127,6 +125,20 @@ describe("reload hand-off store (#111)", () => {
     expect(taken[0].room).toEqual(room);
     expect(taken[0].room).not.toBe(room);
     for (const t of taken.slice(1)) expect("room" in t).toBe(false);
+  });
+
+  it("keeps the room id when the name is missing or not a string: the name is only a label (#243)", () => {
+    const { older, newer } = holders();
+    depositReloadHandoff(
+      [
+        entry({ fromGeneration: older, room: { id: "c" } as never, message: { message_id: "n0", conversation_id: "c" } }),
+        entry({ fromGeneration: older, room: { id: "c", name: 7 } as never, message: { message_id: "n1", conversation_id: "c" } }),
+        entry({ fromGeneration: older, room: { id: "c", name: "a\nb" }, message: { message_id: "n2", conversation_id: "c" } })
+      ],
+      NOW
+    );
+    const { taken } = takeReloadHandoff("agent_x", "conn-a", newer, newer, NOW);
+    expect(taken.map((t) => t.room)).toEqual([{ id: "c", name: "" }, { id: "c", name: "" }, { id: "c", name: "a\nb" }]);
   });
 
   it("bounds what it holds per agent, oldest out first, and reports each drop", () => {

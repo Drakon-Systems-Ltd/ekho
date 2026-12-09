@@ -150,17 +150,48 @@ describe("ekho_send leaves room classification to the relay (#243)", () => {
     expect(sentPayloads.at(-1)).toMatchObject({ recipient: { kind: "agent", id: "agent_b" } });
   });
 
+  // The relay's exact text (relay db.ts), as the SDK client throws it.
+  const mismatch = (cid: string) =>
+    "Ekho request failed for /v1/messages: 400 " +
+    JSON.stringify({
+      error:
+        `recipient/conversation mismatch: conversation ${cid} is a room \u2014 ` +
+        'a "agent" recipient must use recipient.kind "group" (id = the room id) to post into it'
+    });
+
   it("rewrites the relay's room mismatch into a room_id instruction and does not resend", async () => {
+    sendFailure = new Error(mismatch("conv_r"));
+    const tool = (await ekhoSendFactory())({});
+    const err = await tool
+      .execute("c", { recipient_agent_id: "agent_b", conversation_id: "conv_r", message: "hi" })
+      .catch((e: Error) => e);
+    expect(String(err.message)).toContain('resend with room_id="conv_r"');
+    expect(err.message).toContain("a direct message cannot be sent into it");
+    expect(err.message).toContain("If you are a member");
+    expect(err.message).toContain("The message was not delivered.");
+    expect(err.message).not.toContain("Nothing was sent");
+    // Exactly one attempt reached the client; the audience was never widened.
+    expect(sentPayloads).toHaveLength(1);
+    expect(sentPayloads[0]).toMatchObject({ recipient: { kind: "agent", id: "agent_b" } });
+  });
+
+  it("does not rewrite an extension denial whose reason quotes the mismatch phrase", async () => {
     sendFailure = new Error(
-      'Ekho request failed for /v1/messages: 400 {"error":"recipient/conversation mismatch: conversation conv_r is a room"}'
+      'Ekho request failed for /v1/messages: 403 {"error":"denied by extension: recipient/conversation mismatch in policy"}'
     );
     const tool = (await ekhoSendFactory())({});
     await expect(
       tool.execute("c", { recipient_agent_id: "agent_b", conversation_id: "conv_r", message: "hi" })
-    ).rejects.toThrow(/resend with room_id="conv_r"/);
-    // Exactly one attempt reached the client; the audience was never widened.
+    ).rejects.toThrow(/denied by extension/);
     expect(sentPayloads).toHaveLength(1);
-    expect(sentPayloads[0]).toMatchObject({ recipient: { kind: "agent", id: "agent_b" } });
+  });
+
+  it("does not rewrite a mismatch that names a different conversation", async () => {
+    sendFailure = new Error(mismatch("conv_other"));
+    const tool = (await ekhoSendFactory())({});
+    await expect(
+      tool.execute("c", { recipient_agent_id: "agent_b", conversation_id: "conv_r", message: "hi" })
+    ).rejects.toThrow(/conv_other/);
   });
 
   it("passes any other relay error through unchanged", async () => {

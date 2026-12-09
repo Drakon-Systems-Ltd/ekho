@@ -349,13 +349,14 @@ function readHandoffEntry(e: unknown): ReloadHandoffEntry | null {
       typeof depositedAtMs === "number" && Number.isFinite(depositedAtMs);
     if (!ok) return null;
     const entry: ReloadHandoffEntry = { owner, agentId, fromGeneration, fromEpoch, reason, conversationId, message, firstDeferredAtMs, depositedAtMs };
-    // A missing or malformed room drops the record, never the entry. Read once,
-    // in its own guard, so a throwing accessor costs only the record.
+    // A missing or malformed room drops the record, never the entry; the name
+    // is only a label, so a bad one leaves the id. Read once, in its own guard,
+    // so a throwing accessor costs only the record.
     try {
       const r = (e as { room?: unknown }).room as { id?: unknown; name?: unknown } | undefined;
       if (r && typeof r === "object") {
         const { id, name } = r;
-        if (typeof id === "string" && id !== "" && typeof name === "string" && name !== "") entry.room = { id, name };
+        if (typeof id === "string" && id !== "") entry.room = { id, name: typeof name === "string" ? name : "" };
       }
     } catch {
       /* record dropped, entry kept */

@@ -121,26 +121,65 @@ def test_send_direct_message_unchanged(relay_env, monkeypatch):
     assert conn.client.sent["conversation_id"] == "conv_dm"
 
 
-def test_send_rewrites_relay_room_mismatch_and_does_not_resend(relay_env, monkeypatch):
+class _RelayError(RuntimeError):
+    """Same shape as ekho.client.EkhoRequestError: status_code and body."""
+
+    def __init__(self, status_code, body):
+        super().__init__(f"Ekho request failed for /v1/messages: {status_code} {body}")
+        self.status_code = status_code
+        self.body = body
+
+
+# The relay's exact mismatch text (relay db.ts), for conversation conv_r.
+_MISMATCH = (
+    'recipient/conversation mismatch: conversation conv_r is a room \u2014 '
+    'a "agent" recipient must use recipient.kind "group" (id = the room id) to post into it'
+)
+
+
+def _send_failing(monkeypatch, exc, conversation_id="conv_r"):
     conn = _FakeConn()
     calls = []
 
     def failing_send(payload):
         calls.append(payload)
-        raise RuntimeError(
-            "400 recipient/conversation mismatch: conversation conv_r is a room"
-        )
+        raise exc
 
     conn.client.send_message = failing_send
     monkeypatch.setattr(plugin, "ensure_connected", lambda config: conn)
     out = json.loads(
         plugin._handle_ekho_send(
-            {"recipient_agent_id": "agent_b", "conversation_id": "conv_r", "message": "hi"}
+            {"recipient_agent_id": "agent_b", "conversation_id": conversation_id, "message": "hi"}
         )
     )
+    return out, calls
+
+
+def test_send_rewrites_relay_room_mismatch_and_does_not_resend(relay_env, monkeypatch):
+    out, calls = _send_failing(
+        monkeypatch, _RelayError(400, json.dumps({"error": _MISMATCH}))
+    )
     assert 'resend with room_id="conv_r"' in out["error"]
+    assert "a direct message cannot be sent into it" in out["error"]
+    assert "If you are a member" in out["error"]
+    assert "The message was not delivered." in out["error"]
+    assert "Nothing was sent" not in out["error"]
     assert len(calls) == 1  # never widened to the room automatically
     assert calls[0]["recipient"] == {"kind": "agent", "id": "agent_b"}
+
+
+def test_send_does_not_rewrite_extension_denial_that_quotes_the_phrase(relay_env, monkeypatch):
+    body = json.dumps({"error": "denied by extension: recipient/conversation mismatch in policy"})
+    out, calls = _send_failing(monkeypatch, _RelayError(403, body))
+    assert "resend with room_id" not in out["error"]
+    assert "denied by extension" in out["error"]
+    assert len(calls) == 1
+
+
+def test_send_does_not_rewrite_mismatch_for_a_different_conversation(relay_env, monkeypatch):
+    other = _MISMATCH.replace("conv_r", "conv_other")
+    out, _ = _send_failing(monkeypatch, _RelayError(400, json.dumps({"error": other})))
+    assert "resend with room_id" not in out["error"]
 
 
 def test_send_passes_other_relay_errors_through(relay_env, monkeypatch):

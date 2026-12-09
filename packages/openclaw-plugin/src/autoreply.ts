@@ -936,8 +936,17 @@ export function roomRecordFor(
   batch: { rooms?: Array<{ id: string; name: string }> } | undefined,
   conversationId: string
 ): { id: string; name: string } | undefined {
-  const hit = (batch?.rooms ?? []).find((r) => r?.id === conversationId && r.name);
-  return hit ? { id: hit.id, name: hit.name } : undefined;
+  const hit = (batch?.rooms ?? []).find((r) => r?.id === conversationId);
+  return hit ? { id: hit.id, name: typeof hit.name === "string" ? hit.name : "" } : undefined;
+}
+
+/** A room name as a one-line prompt label: each run of control characters or
+ *  U+2028/U+2029 becomes one space, trimmed, cut to 120 characters (the relay's
+ *  room-name limit). Empty for anything that is not a string. A label only; the
+ *  room id decides the framing. */
+export function roomLabel(name: unknown): string {
+  if (typeof name !== "string") return "";
+  return Array.from(name.replace(/[\p{Cc}\u2028\u2029]+/gu, " ").trim()).slice(0, 120).join("").trim();
 }
 
 /** `batch.rooms` plus the room records carried by the given stashes. The
@@ -1930,7 +1939,7 @@ export function buildPrompt(
   // message's reply is framed as going to the whole room, not a 1:1 thread.
   const roomNames = new Map<string, string>();
   for (const room of batch.rooms ?? []) {
-    if (room?.id && room.name) roomNames.set(room.id, room.name);
+    if (room?.id) roomNames.set(room.id, roomLabel(room.name));
   }
   const hasPeer = messages.some((m) => m.sender_kind !== "operator");
   // Conversations the operator also messaged in this batch: their peer latch was
@@ -2001,8 +2010,8 @@ export function buildPrompt(
     // proves nothing: a direct thread may carry any conversation id, so with no
     // record the framing stays 1:1 and the relay classifies the send (#243).
     const roomName = roomNames.get(m.conversation_id);
-    const replyVia = roomName
-      ? `reply into the room "${roomName}" with ekho_send using room_id="${m.conversation_id}" (your reply goes to every member)`
+    const replyVia = roomName !== undefined
+      ? `reply into the room${roomName ? ` "${roomName}"` : ""} with ekho_send using room_id="${m.conversation_id}" (your reply goes to every member)`
       : `reply with ekho_send using recipient_agent_id="${m.sender_agent_id}", conversation_id="${m.conversation_id}"`;
     // Body is fenced with the per-turn token AND every line is indented, so no
     // line the sender submits can appear at column 0 where the plugin's own
@@ -2955,17 +2964,15 @@ export function startAutoReply(opts: {
         const deferredAt =
           typeof carried === "number" && Number.isFinite(carried) && carried <= nowMs ? carried : null;
         const group = admitted.get(m.conversation_id) ?? { messages: [], verdicts: {}, firstAt: nowMs, inflight: false };
-        // A carried room record is untrusted: only for this conversation, and
-        // never a name with a control character or line break, or an absurd length
-        // (it is written into the prompt).
+        // A carried room record is untrusted: it counts only for this
+        // conversation, by id. The name is a label and is cleaned where it is
+        // written into the prompt (roomLabel), so it never decides admission.
         const carriedRoom = (entry as { room?: unknown } | null | undefined)?.room as { id?: unknown; name?: unknown } | undefined;
-        if (
-          !group.carriedRoom && carriedRoom && typeof carriedRoom === "object" &&
-          carriedRoom.id === m.conversation_id &&
-          typeof carriedRoom.name === "string" && carriedRoom.name !== "" && carriedRoom.name.length <= 512 &&
-          !/[\p{Cc}\u2028\u2029]/u.test(carriedRoom.name)
-        ) {
-          group.carriedRoom = { id: m.conversation_id, name: carriedRoom.name };
+        if (!group.carriedRoom && carriedRoom && typeof carriedRoom === "object" && carriedRoom.id === m.conversation_id) {
+          group.carriedRoom = {
+            id: m.conversation_id,
+            name: typeof carriedRoom.name === "string" ? carriedRoom.name : ""
+          };
         }
         group.messages.push(m);
         group.verdicts[key] = v;

@@ -558,14 +558,24 @@ class DeferredDrop(NamedTuple):
     reason: str
 
 
+def room_label(name: Any) -> str:
+    """A room name as a one-line prompt label: each run of control characters,
+    U+2028 or U+2029 becomes one space, trimmed, cut to 120 characters (the
+    relay's room-name limit). Empty for a non-string. A label only; the room id
+    decides the framing."""
+    if not isinstance(name, str):
+        return ""
+    return re.sub(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+", " ", name).strip()[:120].strip()
+
+
 def room_record_for(rooms: Optional[Sequence[Any]], conversation_id: str) -> Optional[Dict[str, str]]:
     """The relay's ``{id, name}`` room record for ``conversation_id`` in ``rooms``,
     or None. No prefix guess: absent means the plugin does not know."""
     for room in rooms or ():
         rid = room.get("id") if isinstance(room, dict) else getattr(room, "id", None)
         rname = room.get("name") if isinstance(room, dict) else getattr(room, "name", None)
-        if rid and rname and str(rid) == conversation_id:
-            return {"id": str(rid), "name": str(rname)}
+        if rid and str(rid) == conversation_id:
+            return {"id": str(rid), "name": rname if isinstance(rname, str) else ""}
     return None
 
 
@@ -1559,8 +1569,8 @@ def build_prompt(
     for room in rooms or []:
         rid = room.get("id") if isinstance(room, dict) else getattr(room, "id", None)
         rname = room.get("name") if isinstance(room, dict) else getattr(room, "name", None)
-        if rid and rname:
-            room_names[str(rid)] = str(rname)
+        if rid:
+            room_names[str(rid)] = room_label(rname)
     has_peer = any(getattr(m, "sender_kind", None) != "operator" for m in messages)
     # Conversations the operator also messaged in this batch: their peer latch was
     # just re-energised, so the budget line says so instead of counting down.
@@ -1648,9 +1658,10 @@ def build_prompt(
         # proves nothing: a direct thread may carry any conversation id, so with
         # no record the framing stays 1:1 and the relay classifies the send (#243).
         room_name = room_names.get(conv)
-        if room_name:
+        if room_name is not None:
+            room_text = f' "{room_name}"' if room_name else ""
             reply_via = (
-                f'reply into the room "{room_name}" with ekho_send using '
+                f'reply into the room{room_text} with ekho_send using '
                 f'room_id="{conv}" (your reply goes to every member)'
             )
         else:
