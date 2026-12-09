@@ -5,6 +5,7 @@ All notable changes to Ekho are documented here.
 ## [Unreleased]
 
 ### Documentation
+- **OpenClaw plugin README: the served-evidence floor is process-wide and ends only with the gateway process (refs #198; the issue stays open).** The reload hand-off section now says that evicting a whole served ledger raises a process-wide floor that can withhold older hand-offs until the gateway restarts. An unreadable record stays local to its agent and connection until its ledger is evicted. Documentation only: no runtime, test, schema or API change, and the tagged release notes are untouched.
 - **Sender-status wording for acks and recipient reports (refs #111; the issue stays open).** Documentation and contract tests only: `openapi.yaml` descriptions, an SDK doc comment and a section in `docs/agent-adapter.md`. No runtime, schema or API change.
 
 ## [0.9.1] - 2026-12-07

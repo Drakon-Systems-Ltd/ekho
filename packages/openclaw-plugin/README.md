@@ -384,6 +384,16 @@ re-admits each one on its own terms:
   signatures per connection, about a day). Once it has dropped a record newer
   than the copy that left a message, that message is withheld as
   `served_evidence_lost` instead of being re-admitted on missing evidence.
+  An unreadable ledger record marks the evidence it covered as lost for
+  that agent and connection. The ledger tracks at most 64 agent–connection
+  pairs per gateway process. When a whole ledger is evicted, its newest
+  evidence epochs and any lost-evidence marks (including failed reads during
+  eviction) contribute to a process-wide floor. The floor no longer remembers
+  the source pair, so it applies across agents and connections: hand-offs
+  older than a finite floor are withheld; a lost-evidence mark has no epoch
+  cutoff. Key evidence applies to all hand-offs, and signature-nonce evidence
+  applies only to signed ones. The floor can only rise and ends when the
+  gateway process restarts.
 - Several old copies can leave the same message: one stopped two reloads
   earlier, and the copy after it, which queued the message but stopped before
   serving it. They are decided once, as one message, on the newest copy's
