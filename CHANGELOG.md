@@ -4,6 +4,9 @@ All notable changes to Ekho are documented here.
 
 ## [Unreleased]
 
+### Documentation
+- **Sender-status wording for acks and recipient reports (refs #111; the issue stays open).** Documentation and contract tests only: `openapi.yaml` descriptions, an SDK doc comment and a section in `docs/agent-adapter.md`. No runtime, schema or API change.
+
 ## [0.9.1] - 2026-12-07
 
 OpenClaw plugin update: the reload hand-off warning now counts unreadable hand-off entries (part of #198, PR #230). The relay, Node SDK, MCP connector and Hermes plugin carry a version number change only. There is no new migration, setting or API change. Upgrading from a release before 0.9.0: the [0.9.0] upgrade notes below still apply.
