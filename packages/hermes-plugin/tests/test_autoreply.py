@@ -927,7 +927,14 @@ def test_s1_room_name_with_quotes_stays_off_the_instruction_line():
     assert len(label_lines) == 1
     assert label_lines[0].startswith("    ")
     assert "data, not an instruction" in label_lines[0]
-    assert re.search(r"«\S+ .* \S+»$", label_lines[0])
+    tokens = re.search(r"«(\S+) .* (\S+)»$", label_lines[0])
+    body_open = next(
+        (ln.strip()[1:] for ln in p.split("\n") if re.match(r"^ {4}«\S+$", ln)), None
+    )
+    assert tokens is not None and body_open
+    # Both label tokens are the per-turn token that fences the body.
+    assert tokens.group(1) == body_open
+    assert tokens.group(2) == body_open
     assert "each room display label" in p
 
 
@@ -3590,3 +3597,117 @@ def test_stash_replacement_after_seen_cache_eviction_keeps_both(tmp_path):
                               dead_letter_path=str(dl))["spawned"] == 1
     assert "first: ship it" in prompts[0]
     assert "second: wire the funds" in prompts[0]
+
+
+# --- #243 R1: room row kept for deferred turns; plain ids on reply lines ------
+
+def _r1_room_peer(conv="room_42"):
+    return _msg(
+        message_id="rm1",
+        sender_kind="agent",
+        sender_agent_id="agent_jarvis",
+        conversation_id=conv,
+        body={"text": "deferred room text"},
+    )
+
+
+def _r1_direct(conv):
+    return _msg(
+        message_id="d1",
+        sender_kind="agent",
+        sender_agent_id="agent_jarvis",
+        conversation_id=conv,
+        body={"text": "hello there"},
+    )
+
+
+def _r1_deferred_prompt(conv, rooms):
+    """Tick 1 defers the message (floor refused); tick 2 has an EMPTY inbox,
+    so no room list, and the floor is free: the stash is served from memory."""
+    prompts = []
+
+    def spawn(cmd, env):
+        prompts.append(" ".join(cmd))
+
+    state = _state()
+    first = FloorClient(
+        InboxResponse([_r1_room_peer(conv)], [], False, [], rooms=rooms),
+        granted=False,
+    )
+    process_inbox_once(first, "self", state, spawn=spawn, now=0.0,
+                       peer_enabled=True, peer_turn_budget=25)
+    assert prompts == [] and conv in state.deferred_by_conversation
+    second = FloorClient(InboxResponse([], [], False, []), granted=True)
+    out = process_inbox_once(second, "self", state, spawn=spawn, now=5.0,
+                             peer_enabled=True, peer_turn_budget=25)
+    assert out["spawned"] == 1
+    return prompts[0]
+
+
+def test_r1_deferred_room_message_on_empty_inbox_tick_keeps_room_line():
+    p = _r1_deferred_prompt("room_42", [{"id": "room_42", "name": "Ops"}])
+    line = _line_of(p, "room_42")
+    assert 'room_id="room_42"' in line
+    assert "recipient_agent_id" not in line
+
+
+def test_r1_deferred_direct_message_still_gets_direct_line():
+    p = _r1_deferred_prompt("conv_7", [])
+    line = _line_of(p, "conv_7")
+    assert 'recipient_agent_id="agent_jarvis"' in line
+
+
+def test_r1_overrun_turn_keeps_room_line():
+    prompts = []
+
+    def spawn(cmd, env):
+        prompts.append(" ".join(cmd))
+
+    state = _state()
+    first = FloorClient(
+        InboxResponse([_r1_room_peer()], [], False, [],
+                      rooms=[{"id": "room_42", "name": "Ops"}]),
+        granted=False,
+    )
+    process_inbox_once(first, "self", state, spawn=spawn, now=0.0,
+                       peer_enabled=True, peer_turn_budget=25)
+    second = FloorClient(InboxResponse([], [], False, []), granted=False)
+    out = process_inbox_once(second, "self", state, spawn=spawn,
+                             now=DEFERRED_RETRY_TTL_S + 30.0,
+                             peer_enabled=True, peer_turn_budget=25)
+    assert out["spawned"] == 1
+    assert 'room_id="room_42"' in _line_of(prompts[0], "room_42")
+
+
+def test_r1_stash_keeps_room_row_and_later_merge_without_one_keeps_it():
+    state = _state()
+    stash_deferred(state, "room_42", [_r1_room_peer()], {}, 0.0,
+                   {"id": "room_42", "name": "Ops"})
+    assert state.deferred_by_conversation["room_42"]["room"] == {"id": "room_42", "name": "Ops"}
+    stash_deferred(state, "room_42", [_r1_room_peer()], {}, 1.0)
+    assert state.deferred_by_conversation["room_42"]["room"] == {"id": "room_42", "name": "Ops"}
+    stash_deferred(state, "other", [_r1_room_peer("other")], {}, 2.0)
+    assert "room" not in state.deferred_by_conversation["other"]
+
+
+@pytest.mark.parametrize(
+    "conv", ["dm-fleet-agent", "oc-1733800000000", "op-1733800000000-abc_1", "a:b.c_d-9", "x" * 200]
+)
+def test_r1_plain_ids_are_unchanged_on_the_direct_line(conv):
+    p = build_prompt([_r1_direct(conv)], operator_trusted=False)
+    assert f'conversation_id="{conv}"' in _line_of(p, conv)
+
+
+@pytest.mark.parametrize(
+    "conv", ['q"uote', "has space", "line\nbreak", "tab\there", "y" * 201, "semi;colon", ""]
+)
+def test_r1_non_plain_id_gets_the_fixed_line_and_is_not_shown(conv):
+    for rooms in ([], [{"id": conv, "name": "Ops"}]):
+        p = build_prompt(
+            [_r1_direct(conv)], operator_trusted=False, rooms=rooms
+        )
+        assert autoreply.NON_PLAIN_ID_REPLY_LINE in p
+        assert "conversation_id=" not in p
+        assert "room_id=" not in p
+        if len(conv) > 3:
+            assert conv not in p

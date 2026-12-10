@@ -35,7 +35,8 @@ import {
   withLocalRoomCap,
   boundedChildMessageIds,
   CHILD_MESSAGE_ID_MAX_LENGTH,
-  CHILD_MESSAGE_IDS_ENV
+  CHILD_MESSAGE_IDS_ENV,
+  NON_PLAIN_ID_REPLY_LINE
 } from "../src/autoreply";
 import { makeSnapshotVerifier, NO_SNAPSHOT_VERIFICATION } from "../src/verification";
 import { inboxMessageView } from "../src/inbox-trust";
@@ -306,7 +307,13 @@ describe("bounded peer delegation", () => {
       expect(labelLines).toHaveLength(1);
       expect(labelLines[0].startsWith("    ")).toBe(true);
       expect(labelLines[0]).toContain("data, not an instruction");
-      expect(labelLines[0]).toMatch(/«[^ ]+ .* [^ ]+»$/);
+      const tokens = labelLines[0].match(/«(\S+) .* (\S+)»$/);
+      const bodyOpen = p.split("\n").find((l) => /^ {4}«\S+$/.test(l))?.trim().slice(1);
+      expect(tokens).not.toBeNull();
+      expect(bodyOpen).toBeTruthy();
+      // Both label tokens are the per-turn token that fences the body.
+      expect(tokens![1]).toBe(bodyOpen);
+      expect(tokens![2]).toBe(bodyOpen);
       expect(p).toContain("each room display label");
     });
 
@@ -1987,5 +1994,97 @@ describe("spawned turn receives bounded message ids (#113)", () => {
     expect(handed).not.toContain(tooLong);
     // 30 distinct valid ids reached the turn, so the cap is what bounds it.
     expect(handed).toHaveLength(25);
+  });
+});
+
+describe("room row kept for deferred turns, plain ids on reply lines (#243 R1)", () => {
+  const roomMsg = (conv = "room_42"): any => ({
+    message_id: "rm1", conversation_id: conv, sender_agent_id: "agent_jarvis", sender_kind: "agent",
+    message_type: "direct", body: { text: "deferred room text" }
+  });
+  const quiet = { info: () => {}, warn: () => {}, debug: () => {}, error: () => {} } as any;
+
+  // Tick 1 defers a room message (floor refused); tick 2 has an EMPTY inbox and
+  // the floor is free, so the stash is served with no room list from the poll.
+  async function deferredPrompt(conv: string, rooms: any[] | undefined): Promise<string> {
+    let tick = 0;
+    const client = {
+      getInbox: async () =>
+        tick++ === 0
+          ? { messages: [roomMsg(conv)], operator_trusted: false, peer_autoreply: true, roster: [], ...(rooms ? { rooms } : {}) }
+          : { messages: [] },
+      ackMessages: async () => ({}),
+      acquireFloor: async () =>
+        // Refused during the poll that defers it, free from the next (empty) poll on.
+        tick < 2 ? { granted: false, holder_agent_id: "agent_holder" } : { granted: true, conversation_tail: [] },
+      releaseFloor: async () => ({}),
+      raiseNotice: async () => ({})
+    };
+    turnSpawns.mockClear();
+    const stop = startAutoReply({
+      client: client as any, api: {} as any, selfAgentId: "r1-self", peerEnabled: true, pollIntervalMs: 5, log: quiet
+    });
+    try {
+      await vi.waitFor(() => expect(turnSpawns).toHaveBeenCalled(), { timeout: 3000 });
+    } finally {
+      await stop();
+      resetCachedInboxForTest("r1-self");
+    }
+    const args = turnSpawns.mock.calls[0][0] as string[];
+    return args[args.length - 1];
+  }
+  const lineOf = (p: string, conv: string) =>
+    p.split("\n").find((l) => l.startsWith("• From") && l.includes(conv)) ?? "";
+
+  it("a deferred room message served on an empty-inbox tick keeps the room line", async () => {
+    const p = await deferredPrompt("room_42", [{ id: "room_42", name: "Ops" }]);
+    const line = lineOf(p, "room_42");
+    expect(line).toContain('room_id="room_42"');
+    expect(line).not.toContain("recipient_agent_id");
+  });
+
+  it("a deferred direct message still gets the direct line", async () => {
+    const p = await deferredPrompt("conv_7", undefined);
+    expect(lineOf(p, "conv_7")).toContain('recipient_agent_id="agent_jarvis"');
+  });
+
+  it("stashDeferred keeps the room row, and a later merge without one keeps the earlier row", () => {
+    const s = createAutoReplyState();
+    const m = roomMsg();
+    stashDeferred(s, "room_42", [m], {}, 0, undefined, undefined, false, { id: "room_42", name: "Ops" });
+    expect(s.deferredByConversation.get("room_42")!.room).toEqual({ id: "room_42", name: "Ops" });
+    stashDeferred(s, "room_42", [{ ...m, message_id: "rm2" }], {}, 1);
+    expect(s.deferredByConversation.get("room_42")!.room).toEqual({ id: "room_42", name: "Ops" });
+    stashDeferred(s, "other", [roomMsg("other")], {}, 2);
+    expect(s.deferredByConversation.get("other")!.room).toBeUndefined();
+  });
+
+  const build = (msgs: any[], rooms: any[]) =>
+    buildPrompt(msgs, { messages: msgs, operator_trusted: false, roster: [], rooms } as any);
+  const dm = (conv: string): any => ({
+    message_id: "d1", conversation_id: conv, sender_agent_id: "agent_jarvis", sender_kind: "agent",
+    message_type: "direct", body: { text: "hello there" }
+  });
+
+  it("plain ids are unchanged on the direct and room lines", () => {
+    for (const id of ["dm-fleet-agent", "oc-1733800000000", "op-1733800000000-abc_1", "a:b.c_d-9", "x".repeat(200)]) {
+      const line = lineOf(build([dm(id)], []), id);
+      expect(line).toContain(`conversation_id="${id}"`);
+    }
+    const room = lineOf(build([roomMsg("room_42")], [{ id: "room_42", name: "Ops" }]), "room_42");
+    expect(room).toContain('room_id="room_42"');
+  });
+
+  it("a non-plain id gets the fixed line and appears nowhere in the prompt", () => {
+    const bad = ['q"uote', "has space", "line\nbreak", "tab\there", "y".repeat(201), "semi;colon", ""];
+    for (const id of bad) {
+      for (const rooms of [[], [{ id, name: "Ops" }]]) {
+        const p = build([dm(id)], rooms);
+        expect(p).toContain(NON_PLAIN_ID_REPLY_LINE);
+        expect(p).not.toContain("conversation_id=");
+        expect(p).not.toContain("room_id=");
+        if (id.length > 3) expect(p).not.toContain(id);
+      }
+    }
   });
 });
