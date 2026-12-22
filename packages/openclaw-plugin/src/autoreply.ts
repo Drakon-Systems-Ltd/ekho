@@ -21,7 +21,7 @@ import {
 import type { VerifyResult } from "./verify.js";
 import type { DeadLetterRecord } from "./dead-letter.js";
 import { coarseDeadLetterReason } from "./delivery-disposition.js";
-import { describeStderr, StderrTail } from "./child-stderr.js";
+import { describeStderr, HELD_STDERR_CAP, holdStderr, mayCaptureStderr, StderrTail } from "./child-stderr.js";
 import type { DeadLetterReason } from "@drakon-systems/ekho-sdk";
 import type { ReloadHandoffDropped, ReloadHandoffEntry } from "./runtime-registry.js";
 
@@ -290,10 +290,11 @@ export const RELOAD_WITHHELD_PREFIX = "reload_withheld:";
 // served that exact message (a turn or the stash took it):
 // `reload_duplicate:already_served`. Not lost.
 export const RELOAD_DUPLICATE_PREFIX = "reload_duplicate:";
-// #247: the turn's child ended non-zero, on a signal or at the turn timeout, so
-// nothing says whether the agent handled these messages:
-// `turn_outcome_unknown:<exit_N|signal_NAME|timeout>`. Many such turns did run,
-// so this is a trace to check, never a reason to run the turn again.
+// #247: the turn's child ended non-zero, on a signal or at the turn timeout.
+// None of the signals read here (exit code, signal, stderr) says whether the
+// agent handled these messages: `turn_outcome_unknown:<exit_N|signal_NAME|timeout>`.
+// Many such turns did run, so this is a trace to check, never a reason to run
+// the turn again.
 export const TURN_OUTCOME_UNKNOWN_PREFIX = "turn_outcome_unknown:";
 // How long an ended child's stderr may take to drain before it is logged as is.
 const STDERR_DRAIN_MS = 250;
@@ -2291,6 +2292,7 @@ async function triggerTurn(
     const noteOnce = createTurnOutcomeReporter();
     const startedAt = performance.now();
     const stderr = new StderrTail();
+    const captured = mayCaptureStderr();
     let unknownNoted = false;
     const noteUnknown = (why: string) => {
       if (unknownNoted) return; // a timed-out child also exits
@@ -2298,7 +2300,11 @@ async function triggerTurn(
       onUnknownOutcome?.(messages, `${TURN_OUTCOME_UNKNOWN_PREFIX}${why}`);
     };
     const warnUnclean = (what: string) => {
-      const said = stderr.released ? "reported above" : describeStderr(stderr);
+      const said = stderr.released
+        ? "reported above"
+        : captured
+          ? describeStderr(stderr)
+          : `not captured (${HELD_STDERR_CAP} or more ended turns' stderr pipes were still open)`;
       stderr.release();
       say(
         "warn",
@@ -2308,7 +2314,7 @@ async function triggerTurn(
     };
     try {
       const child = spawn(node, [entry, "agent", "--agent", agentId, "-m", prompt], {
-        stdio: ["ignore", "ignore", "pipe"],
+        stdio: ["ignore", "ignore", captured ? "pipe" : "ignore"],
         env: {
           ...process.env,
           ...turnEnv,
@@ -2322,11 +2328,13 @@ async function triggerTurn(
       // something it left running, never blocks on a full one. Never destroyed
       // (that would break their writes) and never what keeps this process up.
       // Once the ending is reported the tail is released and the rest discarded.
+      // How many can stay open after their turn is limited: see holdStderr.
       child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
       child.stderr?.on("error", () => { /* the exit code still tells us it ended */ });
       (child.stderr as unknown as { unref?: () => void } | null)?.unref?.();
       const timer = setTimeout(() => {
         try { child.kill("SIGTERM"); } catch { /* already gone */ }
+        holdStderr(child.stderr);
         noteOnce("error", "timeout");
         noteUnknown("timeout");
         warnUnclean(`turn timed out (limit ${TURN_TIMEOUT_SECONDS}s)`);
@@ -2334,6 +2342,7 @@ async function triggerTurn(
       }, TURN_TIMEOUT_SECONDS * 1000);
       child.on("exit", (code, signal) => {
         clearTimeout(timer);
+        holdStderr(child.stderr);
         if (code === 0) {
           noteOnce("completed");
           stderr.release();

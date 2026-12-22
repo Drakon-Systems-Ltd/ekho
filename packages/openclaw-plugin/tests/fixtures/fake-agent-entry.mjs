@@ -45,6 +45,31 @@ switch (process.env.FAKE_TURN_MODE) {
     ).unref();
     process.exitCode = 1;
     break;
+  case "survivor": { // like "refused", but leaves a process holding stderr until told to write
+    process.stderr.write("[openclaw] Reason: Gateway is restarting. Please try again shortly.\n");
+    const survivor = spawn(
+      process.execPath,
+      ["-e", `const fs = require("node:fs"), [dir] = process.argv.slice(1);
+        process.stderr.on("error", () => {});
+        setTimeout(() => process.exit(), 60000);
+        setInterval(() => {
+          if (!fs.existsSync(dir)) process.exit();
+          if (!fs.existsSync(dir + "/write")) return;
+          process.stderr.write("late ".repeat(200000), (err) => {
+            fs.appendFileSync(dir + "/survivor", err ? "broken\\n" : "written\\n");
+            process.exit();
+          });
+        }, 20);`, dir],
+      { detached: true, stdio: ["ignore", "ignore", "inherit"] }
+    );
+    fs.appendFileSync(path.join(dir, "pids"), `${survivor.pid}\n`);
+    survivor.unref();
+    process.exitCode = 1;
+    break;
+  }
+  case "slow": // still running when the loop stops
+    setTimeout(() => { note("turns"); process.exitCode = 1; }, 600);
+    break;
   case "noisy": // far more than a pipe holds, on one line, then a last word
     fs.writeSync(2, `${"head-secret-9 "}${"x1 ".repeat(1000)}`);
     for (let i = 0; i < 400; i++) process.stderr.write("noise 1 ".repeat(1024));

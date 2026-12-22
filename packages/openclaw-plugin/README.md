@@ -357,9 +357,11 @@ repeat its side effects, and it does not tell the sender. The gateway log has th
 message ids (25 at most, then `+N more`), the duration and what the plugin
 recognised in the child's stderr: labels for known OpenClaw failures, and error
 classes and codes from a fixed list. Anything else is logged as `unrecognised
-(N bytes)`. The child's own text is never copied, because it may repeat a message
-or a credential. Treat a label as a hint: a child that prints a message back can
-set off a label that the message happens to contain.
+(N bytes)`. While four or more ended turns have left something running that
+still holds their stderr open, new turns run without stderr capture, and the log
+says `not captured`. The child's own text is never copied, because it may repeat
+a message or a credential. Treat a label as a hint: a child that prints a
+message back can set off a label that the message happens to contain.
 
 Changing the plugin config, even removing a single key, makes OpenClaw replace
 the whole plugin with a new copy in the same gateway process. That is how

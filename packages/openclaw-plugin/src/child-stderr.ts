@@ -5,11 +5,43 @@
 // names), chosen by what the output contains.
 
 import os from "node:os";
+import type { Readable } from "node:stream";
 
 /** Most stderr kept per child, in bytes. Older output is dropped. */
 export const STDERR_TAIL_BYTES = 8 * 1024;
 /** Most recognised items named in one log line. */
 export const STDERR_LOG_ITEMS = 8;
+
+/** While this many ended turns' stderr pipes are still open, no new one is made. */
+export const HELD_STDERR_CAP = 4;
+const HELD_STDERR_KEY = Symbol.for("ekho-adapter.held-stderr");
+
+// Something a turn left running can keep its stderr open long after the turn.
+// The pipe cannot be closed from this side without breaking that process's
+// writes, so the number of them is limited instead. On globalThis so that every
+// loop, and every copy of the plugin a reload leaves in the process, counts the
+// same pipes.
+function heldPipes(): Set<Readable> {
+  const g = globalThis as typeof globalThis & { [HELD_STDERR_KEY]?: Set<Readable> };
+  let held = g[HELD_STDERR_KEY];
+  if (!(held instanceof Set)) g[HELD_STDERR_KEY] = held = new Set();
+  return held;
+}
+
+/** Whether the next turn's stderr may be a pipe. A turn still running is not
+ *  counted, so at most HELD_STDERR_CAP - 1 pipes plus one per turn running at
+ *  the same moment can end up held. */
+export function mayCaptureStderr(): boolean {
+  return heldPipes().size < HELD_STDERR_CAP;
+}
+
+/** The turn is over: count its pipe until it closes. Safe to call twice. */
+export function holdStderr(pipe: Readable | null): void {
+  const held = heldPipes();
+  if (!pipe || pipe.destroyed || held.has(pipe)) return;
+  held.add(pipe);
+  pipe.once("close", () => held.delete(pipe));
+}
 
 /** Keeps the last STDERR_TAIL_BYTES of what it is given, until released. */
 export class StderrTail {
