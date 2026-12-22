@@ -2259,16 +2259,22 @@ async function triggerTurn(
     deferredCtx,
     snapshotVerifier
   );
+  // A host logger that throws must neither lose the messages nor, from a timer or
+  // child event, leave the turn unsettled (#247).
+  const say = (level: "info" | "warn", msg: string): void => logQuietly(log, level, msg);
   const node = process.execPath;
   const entry = process.argv[1]; // the openclaw entry the gateway is running from
   if (!entry) {
-    log?.warn?.("[ekho-autoreply] could not resolve the gateway entry; message consumed without reply");
+    say("warn", "[ekho-autoreply] could not resolve the gateway entry; message consumed without reply");
     return false;
   }
   const agentId = resolveOpenclawAgentId(api);
   const messageIds = boundedChildMessageIds(messages.map((m) => m.message_id));
-  const idList = `[${messageIds.map((id) => inlineSafe(id, CHILD_MESSAGE_ID_MAX_LENGTH)).join(", ")}]`;
-  log?.info?.(`[ekho-autoreply] waking agent '${agentId}' to handle ${messages.length} message(s) ${idList}`);
+  const unlisted = new Set(messages.map((m) => m.message_id)).size - messageIds.length;
+  const idList =
+    `[${messageIds.map((id) => inlineSafe(id, CHILD_MESSAGE_ID_MAX_LENGTH)).join(", ")}` +
+    `${unlisted > 0 ? ` +${unlisted} more` : ""}]`;
+  say("info", `[ekho-autoreply] waking agent '${agentId}' to handle ${messages.length} message(s) ${idList}`);
 
   // Whether a child process actually started. The caller of a deferred/overrun
   // turn dead-letters the stash when it did not (#78) — the messages were acked,
@@ -2292,13 +2298,12 @@ async function triggerTurn(
       onUnknownOutcome?.(messages, `${TURN_OUTCOME_UNKNOWN_PREFIX}${why}`);
     };
     const warnUnclean = (what: string) => {
-      let said = "";
-      try {
-        said = describeStderr(stderr, prompt, messages.map((m) => (typeof m.body?.text === "string" ? m.body.text : "")));
-      } catch { /* a line we could not clean is not logged */ }
-      log?.warn?.(
+      const said = stderr.released ? "reported above" : describeStderr(stderr);
+      stderr.release();
+      say(
+        "warn",
         `[ekho-autoreply] ${what} after ${Math.round(performance.now() - startedAt)}ms; not retried, because the turn ` +
-          `may have run. Messages ${idList}; stderr: ${said || "(none)"}`
+          `may have run. Messages ${idList}; stderr: ${said}`
       );
     };
     try {
@@ -2316,6 +2321,7 @@ async function triggerTurn(
       // Read for as long as anything holds the pipe, so a noisy child, or
       // something it left running, never blocks on a full one. Never destroyed
       // (that would break their writes) and never what keeps this process up.
+      // Once the ending is reported the tail is released and the rest discarded.
       child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
       child.stderr?.on("error", () => { /* the exit code still tells us it ended */ });
       (child.stderr as unknown as { unref?: () => void } | null)?.unref?.();
@@ -2330,7 +2336,8 @@ async function triggerTurn(
         clearTimeout(timer);
         if (code === 0) {
           noteOnce("completed");
-          log?.info?.(`[ekho-autoreply] turn finished (exit 0) after ${Math.round(performance.now() - startedAt)}ms`);
+          stderr.release();
+          say("info", `[ekho-autoreply] turn finished (exit 0) after ${Math.round(performance.now() - startedAt)}ms`);
           done();
           return;
         }
@@ -2345,20 +2352,27 @@ async function triggerTurn(
           warnUnclean(`turn finished (exit ${code ?? signal ?? "?"})`);
           done();
         };
-        const drain = setTimeout(report, child.stderr ? STDERR_DRAIN_MS : 0);
+        const drain = setTimeout(report, child.stderr && !stderr.released ? STDERR_DRAIN_MS : 0);
         child.on("close", report);
       });
       child.on("error", (err) => {
+        if (child.pid !== undefined) {
+          // Not a spawn failure: the child started, and an error since then (a
+          // kill that was refused, say) does not undo that. Its exit or the turn
+          // timeout still ends the turn.
+          say("warn", `[ekho-autoreply] turn process error after it started: ${describeError(err)}`);
+          return;
+        }
         clearTimeout(timer);
         started = false;
         noteOnce("error", "spawn_error");
-        log?.warn?.(`[ekho-autoreply] turn failed to start: ${describeError(err)}`);
+        say("warn", `[ekho-autoreply] turn failed to start: ${describeError(err)}`);
         done();
       });
     } catch (err) {
       started = false;
       noteOnce("error", "spawn_error");
-      log?.warn?.(`[ekho-autoreply] turn spawn threw: ${describeError(err)}`);
+      say("warn", `[ekho-autoreply] turn spawn threw: ${describeError(err)}`);
       done();
     }
   });
@@ -2446,13 +2460,7 @@ export function startAutoReply(opts: {
 
   // Logging on the stop path. stop() promises to secure acked work and never
   // reject; a host logger that throws must not break either promise.
-  const quietly = (level: "info" | "warn", msg: string): void => {
-    try {
-      log?.[level]?.(msg);
-    } catch {
-      /* the record matters, not the log line */
-    }
-  };
+  const quietly = (level: "info" | "warn", msg: string): void => logQuietly(log, level, msg);
 
   // This loop's connection identity: the reload hand-off's ownership key. ""
   // (no context wired) disables the hand-off — the registry refuses it.
@@ -3574,6 +3582,15 @@ export function startAutoReply(opts: {
     }
     return stopping;
   };
+}
+
+/** Log a line; a host logger that throws is ignored. */
+function logQuietly(log: Logger | undefined, level: "info" | "warn", msg: string): void {
+  try {
+    log?.[level]?.(msg);
+  } catch {
+    /* what the caller does next matters, not the log line */
+  }
 }
 
 /** Error text for a log line that can never throw: a thrown value with no

@@ -354,7 +354,12 @@ signal or at the turn timeout: `turn_outcome_unknown:exit_<code>`,
 also exits 1 after some turns that ran, so the record means "check this", not
 "this was lost". The plugin does not run the turn again, because that could
 repeat its side effects, and it does not tell the sender. The gateway log has the
-message ids, the duration and a short redacted extract of the child's stderr.
+message ids (25 at most, then `+N more`), the duration and what the plugin
+recognised in the child's stderr: labels for known OpenClaw failures, and error
+classes and codes from a fixed list. Anything else is logged as `unrecognised
+(N bytes)`. The child's own text is never copied, because it may repeat a message
+or a credential. Treat a label as a hint: a child that prints a message back can
+set off a label that the message happens to contain.
 
 Changing the plugin config, even removing a single key, makes OpenClaw replace
 the whole plugin with a new copy in the same gateway process. That is how
