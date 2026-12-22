@@ -4,6 +4,9 @@ All notable changes to Ekho are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **OpenClaw plugin: a wake that ends badly now leaves a trace (part of #247; the issue stays open).** A reply turn whose child exited non-zero, was killed by a signal or hit the turn timeout was treated as delivered, with only `turn finished (exit 1)` in the log. Its messages now get a dead-letter record, `turn_outcome_unknown:<exit_N|signal_NAME|timeout>`, and the log line carries the message ids, the duration and a bounded, redacted extract of the child's stderr. Lines that repeat the prompt or a message body are withheld. The turn is **not** retried: OpenClaw also exits 1 after turns that ran. Each wake also logs the ids it carries. The new reason stays local; nothing new is sent to the relay.
+
 ### Documentation
 - **README: the served-evidence floor is process-wide and ends only with the gateway process (refs #198).** The "Reloads and held-back messages" section now states its reach (every connection and agent in the process) and its duration (until the gateway restarts). No code change.
 

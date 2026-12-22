@@ -30,6 +30,7 @@ import {
   RELOAD_DUPLICATE_PREFIX,
   RELOAD_READMITTED_REASON,
   RELOAD_WITHHELD_PREFIX,
+  TURN_OUTCOME_UNKNOWN_PREFIX,
   startAutoReply
 } from "../src/autoreply";
 import { coarseDeadLetterReason } from "../src/delivery-disposition";
@@ -55,6 +56,8 @@ describe("coarseDeadLetterReason", () => {
       [DEFERRED_LOOP_STOPPED_REASON, null],
       [INFLIGHT_LOOP_STOPPED_REASON, null],
       [RELOAD_READMITTED_REASON, null],
+      [`${TURN_OUTCOME_UNKNOWN_PREFIX}exit_1`, null],
+      [`${TURN_OUTCOME_UNKNOWN_PREFIX}timeout`, null],
       [`${RELOAD_DUPLICATE_PREFIX}already_served`, null]
     ];
     for (const [input, out] of table) expect(coarseDeadLetterReason(input), input).toBe(out);

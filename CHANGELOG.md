@@ -4,6 +4,9 @@ All notable changes to Ekho are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **OpenClaw plugin: a wake that ends badly now leaves a trace (part of #247; the issue stays open).** A reply turn whose child exited non-zero, was killed by a signal or hit the turn timeout was treated as delivered, with only `turn finished (exit 1)` in the log. Its messages now get a dead-letter record, `turn_outcome_unknown:<exit_N|signal_NAME|timeout>`, and the log line carries the message ids, the duration and a bounded, redacted extract of the child's stderr. Lines that repeat the prompt or a message body are withheld. The turn is **not** retried: OpenClaw also exits 1 after turns that ran. Each wake also logs the ids it carries. The new reason stays local; nothing new is sent to the relay.
+
 ### Documentation
 - **OpenClaw plugin README: the served-evidence floor is process-wide and ends only with the gateway process (refs #198; the issue stays open).** The reload hand-off section now says that evicting a whole served ledger raises a process-wide floor that can withhold older hand-offs until the gateway restarts. An unreadable record stays local to its agent and connection until its ledger is evicted. Documentation only: no runtime, test, schema or API change, and the tagged release notes are untouched.
 - **Sender-status wording for acks and recipient reports (refs #111; the issue stays open).** Documentation and contract tests only: `openapi.yaml` descriptions, an SDK doc comment and a section in `docs/agent-adapter.md`. No runtime, schema or API change.
