@@ -21,7 +21,7 @@ import {
 import type { VerifyResult } from "./verify.js";
 import type { DeadLetterRecord } from "./dead-letter.js";
 import { coarseDeadLetterReason } from "./delivery-disposition.js";
-import { describeStderr, HELD_STDERR_CAP, holdStderr, mayCaptureStderr, StderrTail } from "./child-stderr.js";
+import { countStderr, describeStderr, mayCaptureStderr, STDERR_PIPE_CAP, StderrTail } from "./child-stderr.js";
 import type { DeadLetterReason } from "@drakon-systems/ekho-sdk";
 import type { ReloadHandoffDropped, ReloadHandoffEntry } from "./runtime-registry.js";
 
@@ -2304,7 +2304,7 @@ async function triggerTurn(
         ? "reported above"
         : captured
           ? describeStderr(stderr)
-          : `not captured (${HELD_STDERR_CAP} or more ended turns' stderr pipes were still open)`;
+          : `not captured (${STDERR_PIPE_CAP} turns' stderr pipes were already open)`;
       stderr.release();
       say(
         "warn",
@@ -2324,17 +2324,16 @@ async function triggerTurn(
           [CHILD_MESSAGE_IDS_ENV]: JSON.stringify(messageIds)
         }
       });
+      countStderr(child.stderr); // before anything can await: see mayCaptureStderr
       // Read for as long as anything holds the pipe, so a noisy child, or
       // something it left running, never blocks on a full one. Never destroyed
       // (that would break their writes) and never what keeps this process up.
       // Once the ending is reported the tail is released and the rest discarded.
-      // How many can stay open after their turn is limited: see holdStderr.
       child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
       child.stderr?.on("error", () => { /* the exit code still tells us it ended */ });
       (child.stderr as unknown as { unref?: () => void } | null)?.unref?.();
       const timer = setTimeout(() => {
         try { child.kill("SIGTERM"); } catch { /* already gone */ }
-        holdStderr(child.stderr);
         noteOnce("error", "timeout");
         noteUnknown("timeout");
         warnUnclean(`turn timed out (limit ${TURN_TIMEOUT_SECONDS}s)`);
@@ -2342,7 +2341,6 @@ async function triggerTurn(
       }, TURN_TIMEOUT_SECONDS * 1000);
       child.on("exit", (code, signal) => {
         clearTimeout(timer);
-        holdStderr(child.stderr);
         if (code === 0) {
           noteOnce("completed");
           stderr.release();

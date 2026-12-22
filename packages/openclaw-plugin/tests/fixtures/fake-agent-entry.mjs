@@ -67,6 +67,16 @@ switch (process.env.FAKE_TURN_MODE) {
     process.exitCode = 1;
     break;
   }
+  case "gated": // like "refused", but runs until told to go
+    fs.appendFileSync(path.join(dir, "pids"), `${process.pid}\n`);
+    setTimeout(() => process.exit(), 60000);
+    setInterval(() => {
+      if (!fs.existsSync(dir)) process.exit();
+      if (!fs.existsSync(path.join(dir, "go"))) return;
+      note("turns");
+      process.stderr.write("[openclaw] Reason: Gateway is restarting. Please try again shortly.\n", () => process.exit(1));
+    }, 20);
+    break;
   case "slow": // still running when the loop stops
     setTimeout(() => { note("turns"); process.exitCode = 1; }, 600);
     break;

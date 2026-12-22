@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { startAutoReply, FLOOR_TTL_SECONDS } from "../src/autoreply";
-import { HELD_STDERR_CAP, STDERR_LOG_ITEMS, STDERR_TAIL_BYTES, StderrTail, describeStderr } from "../src/child-stderr";
+import { STDERR_LOG_ITEMS, STDERR_PIPE_CAP, STDERR_TAIL_BYTES, StderrTail, describeStderr } from "../src/child-stderr";
 
 const ENTRY = fileURLToPath(new URL("./fixtures/fake-agent-entry.mjs", import.meta.url));
 const TURN_TIMEOUT_MS = (FLOOR_TTL_SECONDS - 60) * 1000;
@@ -20,7 +20,7 @@ const TOKEN = "swordfish-token";
 let dir: string;
 let realEntry: string;
 const realNode = process.execPath;
-let stop: (() => Promise<void>) | undefined;
+let stops: (() => Promise<void>)[] = [];
 
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "ekho-247-"));
@@ -31,15 +31,16 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
-  await stop?.();
-  stop = undefined;
+  await Promise.all(stops.map((stop) => stop()));
+  stops = [];
   process.argv[1] = realEntry;
   process.execPath = realNode;
   for (const pid of lines("pids")) kill(Number(pid));
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
   fs.rmSync(dir, { recursive: true, force: true });
-  await waitFor(() => heldPipes() === 0); // process-wide: the next test starts from none
+  for (const pipe of filler.splice(0)) pipeSet().delete(pipe);
+  await waitFor(() => openPipes() === 0); // process-wide: the next test starts from none
 });
 
 const lines = (file: string): string[] => {
@@ -50,7 +51,14 @@ const lines = (file: string): string[] => {
 const kill = (pid: number): void => {
   try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
 };
-const heldPipes = (): number => ((globalThis as any)[Symbol.for("ekho-adapter.held-stderr")] as Set<unknown>)?.size ?? 0;
+const pipeSet = (): Set<unknown> => ((globalThis as any)[Symbol.for("ekho-adapter.open-stderr")] ??= new Set());
+const openPipes = (): number => pipeSet().size;
+/** Stand-ins for `n` open pipes, so that a test needs only a few real children. */
+const filler: object[] = [];
+const fillPipes = (n: number): void => {
+  for (let i = 0; i < n; i++) filler.push({});
+  for (const pipe of filler) pipeSet().add(pipe);
+};
 
 async function waitFor(pred: () => boolean, timeoutMs = 10_000): Promise<void> {
   const started = performance.now();
@@ -89,7 +97,7 @@ function start(
     message_type: "direct",
     body: { text: BODY }
   });
-  stop = (opts.startLoop ?? startAutoReply)({
+  const stop = (opts.startLoop ?? startAutoReply)({
     client: {
       getInbox: async () =>
         ({ messages: (batches[polls++] ?? []).map(message), operator_trusted: false, peer_autoreply: true, roster: [] }),
@@ -106,8 +114,9 @@ function start(
     onDeadLetter: (r) => { records.push(...r); return true; },
     onDisposition: (_id, reason) => void dispositions.push(reason)
   });
+  stops.push(stop);
   return {
-    records, dispositions, logs,
+    records, dispositions, logs, stop,
     ended: () => logs.find((l) => l.includes("turn finished")),
     /** One more message, on the next poll; resolves to the line its turn's end logs. */
     wake: async (id: string): Promise<string> => {
@@ -243,28 +252,64 @@ describe("#247 a wake whose child ends badly", () => {
     expect(tail.bytes).toBe(0);
   });
 
-  it("stops capturing while too many ended turns' stderr is held, and resumes when one closes", async () => {
+  it("stops capturing while too many stderr pipes are open, and resumes when one closes", async () => {
+    fillPipes(STDERR_PIPE_CAP - 2);
     const loop = start("survivor", { batches: [] });
-    for (let i = 1; i <= HELD_STDERR_CAP; i++) {
-      expect(await loop.wake(`held${i}`)).toMatch(/stderr: gateway restarting \(\d+ bytes\)$/);
+    for (const id of ["held1", "held2"]) {
+      expect(await loop.wake(id)).toMatch(/stderr: gateway restarting \(\d+ bytes\)$/);
     }
-    expect(heldPipes()).toBe(HELD_STDERR_CAP);
-    expect(await loop.wake("capped")).toMatch(/exit 1\).*stderr: not captured \(4 or more ended turns' stderr pipes were still open\)$/);
+    expect(openPipes()).toBe(STDERR_PIPE_CAP);
+    expect(await loop.wake("capped")).toMatch(/exit 1\).*stderr: not captured \(16 turns' stderr pipes were already open\)$/);
     await loop.settle();
-    expect(lines("runs")).toHaveLength(HELD_STDERR_CAP + 1); // once each
+    expect(lines("runs")).toHaveLength(3); // once each
     expect(outcome(loop.records).at(-1)).toEqual(["capped", "turn_outcome_unknown:exit_1", "turn"]);
-    expect(heldPipes()).toBe(HELD_STDERR_CAP);
+    expect(openPipes()).toBe(STDERR_PIPE_CAP);
 
     kill(Number(lines("pids")[0]));
-    await waitFor(() => heldPipes() < HELD_STDERR_CAP);
+    await waitFor(() => openPipes() < STDERR_PIPE_CAP);
     expect(await loop.wake("resumed")).toMatch(/stderr: gateway restarting \(\d+ bytes\)$/);
   }, 20_000);
 
+  it("turns that overlap cannot pass the cap; those over it still run once, without capture", async () => {
+    fillPipes(STDERR_PIPE_CAP - 2);
+    const loops = ["a", "b", "c", "d"].map((id) => start("gated", { batches: [[id]] }));
+    await waitFor(() => lines("runs").length === 4);
+    expect(lines("turns")).toEqual([]); // none has ended
+    expect(openPipes()).toBe(STDERR_PIPE_CAP);
+
+    fs.writeFileSync(path.join(dir, "go"), "");
+    await waitFor(() => loops.every((l) => l.ended() !== undefined));
+    for (const loop of loops) await loop.settle();
+    const ends = loops.map((l) => l.ended()!);
+    expect(ends.filter((l) => l.includes("stderr: gateway restarting"))).toHaveLength(2);
+    expect(ends.filter((l) => l.includes("stderr: not captured"))).toHaveLength(2);
+    expect(lines("runs").sort()).toEqual(["a", "b", "c", "d"].map((id) => JSON.stringify([id])));
+    expect(lines("turns")).toHaveLength(4);
+    await waitFor(() => openPipes() === STDERR_PIPE_CAP - 2);
+  }, 20_000);
+
+  it("a stopped loop's child that is still alive counts against the loop that follows", async () => {
+    fillPipes(STDERR_PIPE_CAP - 1);
+    const first = start("gated", { batches: [["old"]] });
+    await waitFor(() => lines("runs").length === 1);
+    await first.stop(); // gives up waiting for the turn
+    expect(first.ended()).toBeUndefined();
+    expect(openPipes()).toBe(STDERR_PIPE_CAP);
+
+    const second = start("refused", { batches: [] });
+    expect(await second.wake("new")).toContain("stderr: not captured");
+    fs.writeFileSync(path.join(dir, "go"), "");
+    await waitFor(() => first.ended() !== undefined && openPipes() < STDERR_PIPE_CAP);
+    expect(await second.wake("later")).toContain("stderr: gateway restarting");
+    expect(lines("runs")).toHaveLength(3);
+  }, 20_000);
+
   it("a survivor outlives the drain and the loop: still counted after a reload, still able to write", async () => {
+    fillPipes(STDERR_PIPE_CAP - 2);
     const first = start("survivor", { batches: [] });
-    for (let i = 1; i <= HELD_STDERR_CAP; i++) await first.wake(`held${i}`);
-    await stop!();
-    expect(heldPipes()).toBe(HELD_STDERR_CAP);
+    for (const id of ["held1", "held2"]) await first.wake(id);
+    await first.stop();
+    expect(openPipes()).toBe(STDERR_PIPE_CAP);
 
     // A plugin reload evaluates a second copy of the module in the same process.
     vi.resetModules();
@@ -274,9 +319,9 @@ describe("#247 a wake whose child ends badly", () => {
     expect(await second.wake("after")).toContain("stderr: not captured");
 
     fs.writeFileSync(path.join(dir, "write"), "");
-    await waitFor(() => lines("survivor").length === HELD_STDERR_CAP);
-    expect(lines("survivor")).toEqual(Array(HELD_STDERR_CAP).fill("written"));
-    await waitFor(() => heldPipes() === 0);
+    await waitFor(() => lines("survivor").length === 2);
+    expect(lines("survivor")).toEqual(["written", "written"]);
+    await waitFor(() => openPipes() === STDERR_PIPE_CAP - 2);
   }, 20_000);
 
   it("counts a timed-out turn's pipe while its child lives, and frees it when the child goes", async () => {
@@ -289,10 +334,10 @@ describe("#247 a wake whose child ends badly", () => {
     try {
       const loop = start("hang");
       await waitFor(() => loop.logs.some((l) => l.includes("turn timed out")));
-      expect(heldPipes()).toBe(1);
+      expect(openPipes()).toBe(1);
       refuse.mockRestore();
       children[0]!.kill("SIGKILL");
-      await waitFor(() => loop.ended() !== undefined && heldPipes() === 0);
+      await waitFor(() => loop.ended() !== undefined && openPipes() === 0);
     } finally {
       refuse.mockRestore();
       for (const child of children) child.kill("SIGKILL");
@@ -301,19 +346,23 @@ describe("#247 a wake whose child ends badly", () => {
 
   it("a clean exit frees its pipe", async () => {
     const loop = start("ok");
-    await waitFor(() => loop.ended() !== undefined && heldPipes() === 0);
+    await waitFor(() => loop.ended() !== undefined && openPipes() === 0);
   });
 
-  it("a child that cannot be spawned is a failed start: no unknown outcome, no pipe held, capture unaffected", async () => {
-    process.execPath = path.join(dir, "no-such-node");
+  it.each([
+    ["reports an error", "no-such-node", /turn failed to start: .*ENOENT/],
+    ["throws", "no\0node", /turn spawn threw: /]
+  ])("a spawn that %s is a failed start: no unknown outcome, no pipe counted, capture unaffected", async (_how, name, logged) => {
+    fillPipes(STDERR_PIPE_CAP - 1); // one slot: a leaked one would end capture
+    process.execPath = path.join(dir, name);
     // m1 is held back; m2's turn covers it but never starts.
     const loop = start("refused", { batches: [["m1"], ["m2"]], floor: (polls) => polls > 1 });
     await waitFor(() => loop.records.length > 0);
     await loop.settle();
-    expect(loop.logs.join("\n")).toMatch(/turn failed to start: .*ENOENT/);
+    expect(loop.logs.join("\n")).toMatch(logged);
     expect(outcome(loop.records)).toEqual([["m1", "deferred_retry_spawn_failed", "deferred"]]); // as before #247
     expect(lines("runs")).toEqual([]);
-    expect(heldPipes()).toBe(0);
+    expect(openPipes()).toBe(STDERR_PIPE_CAP - 1);
     process.execPath = realNode;
     expect(await loop.wake("next")).toContain("stderr: gateway restarting");
   });
@@ -322,7 +371,7 @@ describe("#247 a wake whose child ends badly", () => {
     const loop = start("slow", { batches: [["m1"], ["m2"]], floor: (polls) => polls > 1 });
     await waitFor(() => lines("runs").length > 0);
     expect(lines("turns")).toEqual([]); // still running
-    await stop!();
+    await loop.stop();
     expect(outcome(loop.records).map(([id, reason]) => `${id} ${reason}`).sort()).toEqual(
       ["m1", "m2"].map((id) => `${id} turn_outcome_unknown:exit_1`)
     );

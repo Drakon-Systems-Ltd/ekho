@@ -12,35 +12,35 @@ export const STDERR_TAIL_BYTES = 8 * 1024;
 /** Most recognised items named in one log line. */
 export const STDERR_LOG_ITEMS = 8;
 
-/** While this many ended turns' stderr pipes are still open, no new one is made. */
-export const HELD_STDERR_CAP = 4;
-const HELD_STDERR_KEY = Symbol.for("ekho-adapter.held-stderr");
+/** Most turns' stderr pipes open at once in this process, running turns included. */
+export const STDERR_PIPE_CAP = 16;
+const OPEN_STDERR_KEY = Symbol.for("ekho-adapter.open-stderr");
 
 // Something a turn left running can keep its stderr open long after the turn.
 // The pipe cannot be closed from this side without breaking that process's
 // writes, so the number of them is limited instead. On globalThis so that every
 // loop, and every copy of the plugin a reload leaves in the process, counts the
 // same pipes.
-function heldPipes(): Set<Readable> {
-  const g = globalThis as typeof globalThis & { [HELD_STDERR_KEY]?: Set<Readable> };
-  let held = g[HELD_STDERR_KEY];
-  if (!(held instanceof Set)) g[HELD_STDERR_KEY] = held = new Set();
-  return held;
+function openPipes(): Set<Readable> {
+  const g = globalThis as typeof globalThis & { [OPEN_STDERR_KEY]?: Set<Readable> };
+  let open = g[OPEN_STDERR_KEY];
+  if (!(open instanceof Set)) g[OPEN_STDERR_KEY] = open = new Set();
+  return open;
 }
 
-/** Whether the next turn's stderr may be a pipe. A turn still running is not
- *  counted, so at most HELD_STDERR_CAP - 1 pipes plus one per turn running at
- *  the same moment can end up held. */
+/** Whether the next turn's stderr may be a pipe. The cap holds only if the
+ *  spawn and countStderr follow with no await in between. */
 export function mayCaptureStderr(): boolean {
-  return heldPipes().size < HELD_STDERR_CAP;
+  return openPipes().size < STDERR_PIPE_CAP;
 }
 
-/** The turn is over: count its pipe until it closes. Safe to call twice. */
-export function holdStderr(pipe: Readable | null): void {
-  const held = heldPipes();
-  if (!pipe || pipe.destroyed || held.has(pipe)) return;
-  held.add(pipe);
-  pipe.once("close", () => held.delete(pipe));
+/** Count a just-spawned child's stderr pipe until it closes. The pipe of a child
+ *  that failed to start closes too; a spawn that throws leaves none to count. */
+export function countStderr(pipe: Readable | null | undefined): void {
+  if (!pipe) return;
+  const open = openPipes();
+  open.add(pipe);
+  pipe.once("close", () => open.delete(pipe));
 }
 
 /** Keeps the last STDERR_TAIL_BYTES of what it is given, until released. */
