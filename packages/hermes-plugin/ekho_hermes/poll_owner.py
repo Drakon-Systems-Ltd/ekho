@@ -8,7 +8,8 @@ before every tick, before anything is read or acknowledged:
 1. ``EKHO_AUTOREPLY_DISABLE=1``: there is no loop at all (``connection.py``).
 2. The running gateway is this process (or this is the plugin-host process the
    gateway itself runs its plugins in): poll.
-3. The running gateway is another process: do not poll.
+3. The running gateway is another process, or another process holds the
+   gateway lock: do not poll.
 4. No gateway: poll only in an interactive terminal session, or in a backend
    Hermes itself identifies as ``serve``. Everything else leaves the messages
    on the relay and says so once.
@@ -92,7 +93,7 @@ def inbox_note(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
         return "This process has not read the Ekho inbox yet, so this list says nothing about it."
     elif decision.poll:
         return None
-    elif decision.gateway_pid is not None:
+    elif decision.reason == "other-gateway":
         why = "the running Hermes gateway does"
     else:
         why = "no Hermes gateway is running and this is not an interactive session"
@@ -120,6 +121,16 @@ def _gateway_pid() -> Optional[int]:
     if pid is None:
         return None
     return int(pid)
+
+
+def _gateway_lock_held() -> bool:
+    """Some process holds the gateway lock of this HERMES_HOME. ``get_running_pid``
+    makes the same probe but then gives None for a holder whose command line it
+    does not recognise, or whose pid belongs to another container."""
+    import gateway.status as status  # type: ignore
+
+    active = getattr(status, "is_gateway_runtime_lock_active", None)
+    return callable(active) and active() is True
 
 
 def _is_plugin_host() -> bool:
@@ -163,6 +174,7 @@ class PollOwner:
         self._env = os.environ if env is None else env
         self._was_interactive = False
         self._unowned_ticks = 0
+        self._unnamed_ticks = 0
         self._said: set = set()
 
     def _short_lived(self) -> Optional[str]:
@@ -184,6 +196,7 @@ class PollOwner:
     def decide(self) -> Decision:
         try:
             pid = _gateway_pid()
+            unnamed = pid is None and _gateway_lock_held()
         except Exception as exc:  # noqa: BLE001 — an unknown Hermes must not go deaf
             self._once(
                 "unknown",
@@ -194,6 +207,21 @@ class PollOwner:
                 exc,
             )
             return Decision(True, "unknown-hermes")
+        self._unnamed_ticks = self._unnamed_ticks + 1 if unnamed else 0
+        if unnamed:
+            self._unowned_ticks = 0
+            # Said from the second tick on: another process making this same probe
+            # holds the lock for a moment, and that is not a gateway.
+            if self._unnamed_ticks > 1:
+                self._once(
+                    "unnamed-gateway",
+                    logging.WARNING,
+                    "[ekho-autoreply] NOT reading the inbox: another process holds the "
+                    "Hermes gateway lock of this profile, but Hermes does not name it as "
+                    "the running gateway. If no process answers Ekho messages, restart the "
+                    "gateway with `hermes gateway`",
+                )
+            return Decision(False, "other-gateway")
         if pid is not None:
             self._unowned_ticks = 0
             if pid == os.getpid():
@@ -235,7 +263,7 @@ class PollOwner:
         decision = self.decide()
         with _state_lock:
             previous, _last_decision = _last_decision, decision
-        if decision.reason == "other-gateway":
+        if decision.reason == "other-gateway" and decision.gateway_pid is not None:
             self._once(
                 "other-gateway",
                 logging.INFO,

@@ -219,6 +219,7 @@ class DeferredJournal:
         self._next_recovery: Optional[float] = None
         self._claims: Dict[str, int] = {}  # path -> locked fd
         self._recorded: Set[str] = set()
+        self._failures_said: Set[Tuple[str, str]] = set()  # until a write works again
 
     # -- what is owed a turn or a record
 
@@ -377,16 +378,20 @@ class DeferredJournal:
         try:
             _end_torn_line()
             append_dead_letters([(m, verdict) for m in messages])
+            self._failures_said.clear()
             return True
         except Exception as exc:  # noqa: BLE001
-            self._log.warning(
-                "[ekho-autoreply] dead-letter write failed (%s) for %d message(s), "
-                "ids %s: %s",
-                reason,
-                len(messages),
-                _id_list(messages),
-                exc,
-            )
+            ids = _id_list(messages)
+            if (reason, ids) not in self._failures_said:  # retried every tick
+                self._failures_said.add((reason, ids))
+                self._log.warning(
+                    "[ekho-autoreply] dead-letter write failed (%s) for %d message(s), "
+                    "will retry; ids %s: %s",
+                    reason,
+                    len(messages),
+                    ids,
+                    exc,
+                )
             return False
 
     # -- files of processes that ended

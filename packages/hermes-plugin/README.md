@@ -120,18 +120,20 @@ or a signed one the agent cannot check yet for the same reason.
 
 ### Which process reads the inbox
 
-Hermes loads plugins in every process it starts, but only one of them may read
+Hermes loads plugins in every process it starts, but only one of them should read
 the Ekho inbox: reading acknowledges a message, so a short-lived process could
 take one and end before the reply turn. The plugin asks before every poll:
 
 - **The Hermes gateway is running:** the gateway process reads the inbox and no
-  other process does, an interactive session included. A gateway that is still
-  starting begins as soon as it is registered as running.
+  other process does, an interactive session included. The process that holds
+  Hermes' gateway lock counts as the gateway. One that is still starting begins
+  as soon as it has that lock.
 - **No gateway is running:** an interactive Hermes terminal session reads the
   inbox, and so does a `hermes serve` / `hermes dashboard` backend on a Hermes
   whose plugin context reports the process role `serve`. If a gateway starts
   later, that process stops reading, first finishing the messages it already
-  holds.
+  holds. Two such sessions open at the same time without a gateway both read, so
+  a message can wake a turn in each, as before.
 - **Everything else without a gateway does not read it:** one-shot chats
   (`-q`, `-z`), cron workers, kanban workers, the TUI gateway, ACP,
   `hermes mcp serve`, and a `serve`, dashboard or desktop backend on a Hermes
@@ -142,8 +144,9 @@ take one and end before the reply turn. The plugin asks before every poll:
   but each asks only about its own gateway: two gateways are two readers, and an
   interactive session of a profile that another profile's gateway serves reads
   beside it.
-- **Containers that share one home** (a gateway in one, a dashboard in another)
-  cannot see each other's processes, so each may read the inbox. Set
+- **Containers that share one home:** a gateway in one is noticed in the others by
+  its lock, if the shared file system supports locks between them. Where it does
+  not, or without a gateway, each may read the inbox: set
   `EKHO_AUTOREPLY_DISABLE=1` in all but one.
 - **`plugins.isolation: host`:** the plugin host that the gateway starts reads
   the inbox. One that runs behind a `plugins.host.launcher`, or that belongs to

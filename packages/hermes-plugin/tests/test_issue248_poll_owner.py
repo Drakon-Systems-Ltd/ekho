@@ -76,6 +76,7 @@ def _child_main(cfg):
                 return None
 
         status.owns_gateway_runtime_lock = lambda: bool(cfg.get("owns_lock"))
+        status.is_gateway_runtime_lock_active = lambda: (root / "gateway.locked").exists()
         if mode != "nofunc":
             status.get_running_pid = get_running_pid
         package = types.ModuleType("gateway")
@@ -526,6 +527,21 @@ def test_the_real_gateway_status_answers_and_keeps_its_files(box):
     assert box.events("get_inbox") == []
     assert box.logs("cannot ask this Hermes") == []
     assert stale.exists(), "cleanup_stale=False: Hermes' files are not ours to remove"
+    # A holder of the real lock that Hermes does not recognise as a gateway.
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import sys, gateway.status as s\n"
+         "print(s.acquire_gateway_runtime_lock(), flush=True)\nsys.stdin.read()"],
+        env={**os.environ, "HOME": str(box.home), "HERMES_HOME": str(box.home / ".hermes")},
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    )
+    box.children.append(holder)
+    assert holder.stdout.readline().strip() == "True"
+    box.start("chat", gateway="real", env={"HERMES_INTERACTIVE": "1"}, app=True)
+    box.wait(
+        lambda: box.logs("NOT reading the inbox", "chat") or box.events("get_inbox", "chat"),
+        "a decision beside the lock",
+    )
+    assert box.events("get_inbox") == []
 
 
 def test_a_gateway_that_hermes_does_not_recognise_by_its_command_line_polls(box):
@@ -537,6 +553,22 @@ def test_a_gateway_that_hermes_does_not_recognise_by_its_command_line_polls(box)
     box.ticks("beside", 12)
     assert box.events("get_inbox", "beside") == [] and beside.poll() is None
     assert box.logs("NOT reading the inbox", "legacy") == []
+
+
+def test_a_held_gateway_lock_without_a_pid_keeps_an_interactive_session_away(box):
+    """The gateway of the test above, or one in another container: Hermes knows
+    that its lock is held and cannot say by which process."""
+    (box.root / "gateway.locked").touch()
+    (box.root / "floor-free").touch()
+    box.send("m1")
+    box.start("chat", env={"HERMES_INTERACTIVE": "1"}, app=True)
+    box.ticks("chat")
+    assert box.events("get_inbox") == []
+    warnings = box.logs("NOT reading the inbox", "chat")
+    assert [e["level"] for e in warnings] == ["WARNING"]
+    (box.root / "gateway.locked").unlink()
+    box.wait(lambda: box.turns(), "the turn once the lock is free")
+    assert box.turns() == ["m1"]
 
 
 # --- Change 2: what outlives the process -------------------------------------
@@ -708,9 +740,11 @@ def test_a_dead_letter_that_failed_is_written_when_the_disk_recovers(box):
     box.holder("first", "m1", spawn_fails=True)
     (box.root / "floor-free").touch()
     box.wait(lambda: box.logs("dead-letter write failed"), "the failed write")
-    box.polls("first", 2)
+    box.polls("first", 8)
     held = box.records("m1")
     assert len(held) == 1, "the only copy left stays on disk"
+    # One from the turn that failed, one from the retry; not one per tick.
+    assert len(box.logs("dead-letter write failed")) == 2
     blocker.rmdir()
     box.polls("first")
     assert box.dead_ids() == ["m1"]
