@@ -116,7 +116,8 @@ and logs their ids. They get a record there, not a late turn. What the record
 does and does not say:
 
 - **Normally one record per message.** An interruption at the wrong moment, right
-  after the record was written, can leave a second one.
+  after the record was written or before the relay has the acknowledgement, can
+  leave a second one.
 - **A record does not prove that there was no turn.** If the process ends in the
   moment its turn starts, or the file could not be updated, a message that had
   its turn can be in it. If the process ends before the relay has the
