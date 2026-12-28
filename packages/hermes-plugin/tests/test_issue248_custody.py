@@ -1,0 +1,556 @@
+"""#248: a message leaves memory and file only when its turn's process has
+started or its dead letter is written, and recovery takes only what is its own.
+
+No process has to end here, so everything runs in this one; the tests with real
+processes are in test_issue248_poll_owner.py. Order is forced with events.
+"""
+
+import contextlib
+import errno
+import json
+import logging
+import os
+import stat
+import subprocess
+import sys
+import threading
+import types
+from pathlib import Path
+
+import pytest
+
+from ekho import InboxMessage, InboxResponse
+from ekho_hermes import autoreply, deferred_journal, poll_owner
+
+LIMIT_S = 40.0
+# conftest replaces it per test; this is the real one.
+REAL_GATEWAY_PID = poll_owner._gateway_pid
+NOW = 1000.0
+OVERRUN = NOW + autoreply.DEFERRED_RETRY_TTL_S + 1
+OTHER_CONTAINER = "0123456789ab.1.5"
+
+
+def message(mid, conv="c1", kind="agent"):
+    return InboxMessage.from_dict({
+        "message_id": mid, "conversation_id": conv, "correlation_id": "x",
+        "sender_agent_id": "peer", "sender_kind": kind, "message_type": "direct",
+        "priority": "normal", "body": {"text": f"body-of-{mid}."}, "metadata": {},
+        "created_at": "2026-12-28T07:00:00.000Z", "deadline_at": "2027-12-28T07:00:00.000Z",
+    })
+
+
+class Relay:
+    def __init__(self):
+        self.batch, self.acked, self.released = [], [], []
+        self.floor_free = False
+        self.history = {}
+        self.polls = 0
+        self.polled = threading.Condition()
+
+    def get_inbox(self):
+        with self.polled:
+            self.polls += 1
+            self.polled.notify_all()
+        batch, self.batch = self.batch, []
+        return InboxResponse(
+            messages=batch, controls=[], operator_trusted=True, peer_autoreply=True,
+            conversation_history=self.history,
+        )
+
+    def ack_messages(self, acks):
+        self.acked += [a["message_id"] for a in acks]
+
+    def acquire_floor(self, conv, ttl):
+        return {"granted": self.floor_free}
+
+    def release_floor(self, conv):
+        self.released.append(conv)
+
+
+class Scene:
+    """One loop's state over a throwaway state directory."""
+
+    def __init__(self, directory):
+        self.dir = directory
+        self.relay = Relay()
+        self.clock = 0.0
+        self.log = logging.getLogger("issue248-custody")
+        self.state = autoreply.AutoReplyState()
+        self.guard = poll_owner.LoopGuard(
+            self.relay, self.state, self.log, clock=lambda: self.clock
+        )
+        self.journal = self.guard.journal
+
+    def default_spawn(self, cmd, env):
+        autoreply._default_spawn(cmd, env, on_started=self.guard.turn_started)
+
+    def tick(self, *messages, now=NOW, spawn=None):
+        """One tick as the loop runs it."""
+        self.relay.batch = list(messages)
+        with contextlib.suppress(TypeError, RuntimeError):  # "tick failed", a debug line
+            autoreply.process_inbox_once(
+                self.relay, "me", self.state, log=self.log, now=now,
+                spawn=spawn or self.default_spawn,
+            )
+        self.guard.after_tick()
+
+    def hold_back(self, mid="held"):
+        self.tick(message(mid))
+        assert self.on_disk() == [mid] and self.stashed() == [mid]
+        self.relay.floor_free = True
+
+    # what is where
+    def stashed(self):
+        return [m.message_id for s in self.state.deferred_by_conversation.values()
+                for m in s["messages"]]
+
+    def files(self, prefix="deferred-"):
+        return sorted(p for p in self.dir.iterdir() if p.name.startswith(prefix))
+
+    def on_disk(self):
+        return [m["message_id"] for p in self.files() for m in json.loads(p.read_text())["messages"]]
+
+    def dead(self):
+        try:
+            lines = (self.dir / "dead-letter.jsonl").read_text().splitlines()
+        except FileNotFoundError:
+            return []
+        return [(r["message"]["message_id"], r["reason"]) for r in map(json.loads, lines)]
+
+    def look(self, journal=None):
+        self.clock += deferred_journal.RECOVERY_INTERVAL_S + 1
+        (journal or self.journal).recover_orphans()
+
+
+@pytest.fixture
+def scene(monkeypatch, caplog):
+    directory = Path(deferred_journal.state_dir())  # conftest's throwaway one
+    monkeypatch.setattr(
+        autoreply, "default_dead_letter_path", lambda: str(directory / "dead-letter.jsonl")
+    )
+    caplog.set_level(logging.INFO, logger="issue248-custody")
+    return Scene(directory)
+
+
+def warnings(caplog, text):
+    return [r.getMessage() for r in caplog.records
+            if r.levelno == logging.WARNING and text in r.getMessage()]
+
+
+# --- Until the turn starts -----------------------------------------------------
+
+
+def test_a_retry_that_fails_before_its_turn_is_recorded_and_releases_the_floor(scene):
+    scene.hold_back()
+    scene.relay.history = ["not a mapping"]
+    scene.tick()
+    assert scene.dead() == [("held", "deferred_retry_spawn_failed")]
+    assert scene.relay.released == ["c1"]
+    assert scene.stashed() == [] and scene.files() == []
+
+
+def test_an_overrun_that_fails_before_its_turn_is_recorded(scene, monkeypatch):
+    scene.hold_back()
+
+    def broken(*args):
+        raise RuntimeError("no budget")
+
+    monkeypatch.setattr(autoreply, "effective_conversation_budget", broken)
+    scene.tick(now=OVERRUN)
+    assert scene.dead() == [("held", "deferred_expired_spawn_failed")]
+    assert scene.stashed() == [] and scene.files() == []
+
+
+@pytest.mark.parametrize("now", [NOW, OVERRUN], ids=["retry", "overrun"])
+def test_a_held_back_message_is_in_memory_and_on_disk_until_the_turn_starts(
+    scene, monkeypatch, now
+):
+    scene.hold_back()
+    seen = []
+    real = autoreply.build_prompt
+
+    def build_prompt(*args, **kwargs):
+        seen.append((scene.stashed(), scene.on_disk()))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(autoreply, "build_prompt", build_prompt)
+    scene.tick(now=now, spawn=lambda cmd, env: seen.append((scene.stashed(), scene.on_disk())))
+    assert seen == [(["held"], ["held"])] * 2
+    assert scene.stashed() == [] and scene.files() == [] and scene.dead() == []
+
+
+# --- After the turn has started --------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["covering", "retry", "overrun"])
+def test_an_error_after_the_start_neither_repeats_nor_records_the_message(
+    scene, monkeypatch, caplog, path
+):
+    scene.hold_back()
+    starts = []
+
+    class Child:
+        def communicate(self, timeout=None):
+            # Here the process runs, so nothing may still hold its messages.
+            starts.append((scene.stashed(), [p.name for p in scene.files()]))
+            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+    monkeypatch.setattr(autoreply.subprocess, "Popen", lambda cmd, **kw: Child())
+    fresh = [message("fresh", kind="operator")] if path == "covering" else []
+    scene.tick(*fresh, now=OVERRUN if path == "overrun" else NOW)
+    scene.tick()
+    assert starts == [([], [])], "one start, with the message out of memory and file"
+    assert scene.dead() == [] and scene.stashed() == [] and scene.files() == []
+    assert len(warnings(caplog, "turn started")) == 1
+
+
+def test_a_covering_turn_that_never_starts_keeps_the_stash(scene):
+    scene.hold_back()
+    scene.relay.floor_free = False
+
+    def spawn(cmd, env):
+        raise OSError("no process")
+
+    scene.tick(message("fresh", kind="operator"), spawn=spawn)
+    assert scene.dead() == [("fresh", "turn_not_started")]
+    assert scene.stashed() == ["held"] and scene.on_disk() == ["held"]
+
+
+def test_an_injected_spawn_that_raises_has_not_started_a_turn(scene):
+    """Through ``start_autoreply``, which is where an embedder's spawn goes in."""
+    calls = []
+
+    def spawn(cmd, env):
+        calls.append([p.name for p in scene.files()])
+        raise OSError("no process")
+
+    scene.relay.batch = [message("m1", kind="operator")]
+    stop = autoreply.start_autoreply(
+        client=scene.relay, self_agent_id="me", log=scene.log, poll_interval_s=0.01, spawn=spawn
+    )
+    try:
+        with scene.relay.polled:
+            # The poll after the tick with the message: that tick is over.
+            assert scene.relay.polled.wait_for(lambda: scene.relay.polls >= 2, LIMIT_S)
+    finally:
+        stop()
+    assert len(calls) == 1 and len(calls[0]) == 1, "on disk while the spawn is tried"
+    assert scene.dead() == [("m1", "turn_not_started")]
+
+
+# --- Taking over a file ------------------------------------------------------------
+
+
+def orphan(scene, mid="m1", start=None, pid=None):
+    """A file as the plugin writes it, renamed to say that its owner is a process
+    that has ended (or one in another container)."""
+    writer = deferred_journal.DeferredJournal(autoreply.AutoReplyState(), log=scene.log)
+    writer.hold([message(mid)])
+    written = Path(writer._path)
+    if pid is None:
+        ended = subprocess.Popen([sys.executable, "-c", ""])
+        ended.wait(timeout=LIMIT_S)
+        pid = ended.pid
+    _deferred, _pid, own_start, tail = written.name.split("-")
+    target = written.with_name(f"deferred-{pid}-{start or own_start}-{tail}")
+    written.rename(target)
+    if writer._lock_fd is not None:  # the kernel does this when a process ends
+        os.close(writer._lock_fd)
+        writer._lock_fd = None
+    return target
+
+
+@pytest.fixture
+def needs_locks():
+    pytest.importorskip("fcntl")
+
+
+@pytest.mark.parametrize("held", ["before", "after"])
+def test_a_claimant_that_stands_still_at_the_rename_keeps_its_file(
+    scene, monkeypatch, needs_locks, held
+):
+    """The other one sees both as strangers: neither pid means anything to it."""
+    orphan(scene, start=OTHER_CONTAINER)
+    slow = deferred_journal.DeferredJournal(autoreply.AutoReplyState(), log=scene.log)
+    slow._pid, slow._start = 999999998, OTHER_CONTAINER
+    at_rename, other_decided, slow_appended, other_done = (threading.Event() for _ in range(4))
+    real_rename, real_append = os.rename, autoreply.append_dead_letters
+    taken_by_other = []
+
+    def rename(src, dst, **kw):
+        if threading.current_thread() is thread:
+            if held == "after":
+                real_rename(src, dst, **kw)
+            at_rename.set()
+            assert other_decided.wait(LIMIT_S)
+            return None if held == "after" else real_rename(src, dst, **kw)
+        taken_by_other.append(src)
+        other_decided.set()
+        if held == "after":
+            # The worst moment: the slow one has written its record already.
+            slow_appended.wait(LIMIT_S)
+        return real_rename(src, dst, **kw)
+
+    def append(*args, **kw):
+        real_append(*args, **kw)
+        if threading.current_thread() is thread:
+            slow_appended.set()
+            assert other_done.wait(LIMIT_S)
+
+    monkeypatch.setattr(os, "rename", rename)
+    monkeypatch.setattr(autoreply, "append_dead_letters", append)
+    thread = threading.Thread(target=slow.recover_orphans, daemon=True)
+    thread.start()
+    assert at_rename.wait(LIMIT_S)
+    scene.look()
+    other_decided.set()
+    other_done.set()
+    thread.join(LIMIT_S)
+    assert not thread.is_alive()
+    assert taken_by_other == []
+    assert scene.dead() == [("m1", "deferred_process_ended")]
+    assert scene.files() == []
+
+
+def test_a_temp_file_from_another_container_is_removed_only_when_old_and_unlocked(
+    scene, needs_locks
+):
+    import fcntl
+
+    paths = {}
+    for i, name in enumerate(("young", "old", "old-locked")):
+        paths[name] = scene.dir / f"deferred-999999999-{OTHER_CONTAINER}-0000000{i}.json.tmp"
+        paths[name].write_text("")
+        if name != "young":
+            os.utime(paths[name], (1, 1))
+    with open(paths["old-locked"]) as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        scene.look()
+    assert [name for name in paths if paths[name].exists()] == ["young", "old-locked"]
+
+
+def test_a_lock_that_somebody_holds_is_respected_in_our_own_pid_space(scene, needs_locks):
+    import fcntl
+
+    path = orphan(scene)
+    with open(path) as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        scene.look()
+        assert path.exists() and scene.dead() == []
+    scene.look()
+    assert scene.dead() == [("m1", "deferred_process_ended")]
+
+
+def test_where_locks_do_not_work_only_a_file_of_our_own_pid_space_is_taken(
+    scene, monkeypatch, needs_locks
+):
+    ours, theirs = orphan(scene, "ours"), orphan(scene, "theirs", start=OTHER_CONTAINER)
+
+    def flock(fd, how):
+        raise OSError(errno.ENOLCK, "No locks available")
+
+    monkeypatch.setattr(deferred_journal.fcntl, "flock", flock)
+    scene.look()
+    assert scene.dead() == [("ours", "deferred_process_ended")]
+    assert not ours.exists() and theirs.exists()
+
+
+def test_a_file_that_cannot_be_opened_keeps_its_name_and_is_taken_later(scene, monkeypatch):
+    path = orphan(scene)
+    real_open = os.open
+
+    def refuse(name, *args, **kw):
+        if Path(name).name.startswith("deferred-"):
+            raise PermissionError(errno.EACCES, "Permission denied", str(name))
+        return real_open(name, *args, **kw)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", refuse)
+        scene.look()
+    assert scene.files() == [path], "a claimed name would wait for this process to end"
+    scene.look()
+    assert scene.dead() == [("m1", "deferred_process_ended")]
+
+
+@pytest.mark.skipif(not os.path.exists("/proc/self/fd"), reason="needs /proc/self/fd")
+def test_without_fcntl_no_file_is_renamed_or_removed_while_it_is_open(scene, monkeypatch):
+    """Windows, emulated: a rename or an unlink of an open file fails there."""
+    def refuses_open_files(real):
+        def call(path, *args, **kw):
+            with contextlib.suppress(FileNotFoundError):
+                want = os.stat(path)
+                for fd in os.listdir("/proc/self/fd"):
+                    with contextlib.suppress(OSError):
+                        if os.path.samestat(os.fstat(int(fd)), want):
+                            raise RuntimeError(f"{path} is open")
+            return real(path, *args, **kw)
+        return call
+
+    monkeypatch.setattr(deferred_journal, "fcntl", None)
+    for name in ("replace", "rename", "unlink"):
+        monkeypatch.setattr(os, name, refuses_open_files(getattr(os, name)))
+    scene.hold_back()
+    assert scene.on_disk() == ["held"]
+    orphan(scene)
+    scene.look()
+    assert scene.dead() == [("m1", "deferred_process_ended")]
+    assert scene.on_disk() == ["held"]
+
+
+# --- What recovery reads ---------------------------------------------------------
+
+
+def look_in_a_thread(scene):
+    """A look that blocks must fail the test, not hang it."""
+    thread = threading.Thread(target=scene.look, daemon=True)
+    thread.start()
+    thread.join(LIMIT_S)
+    assert not thread.is_alive(), "recovery blocks"
+
+
+@pytest.mark.parametrize("kind", ["link", "fifo", "directory"])
+def test_a_name_that_is_not_a_regular_file_is_ignored_with_one_warning(scene, caplog, kind):
+    path = orphan(scene)
+    kept = path.with_name("kept-elsewhere")
+    path.rename(kept)
+    if kind == "link":
+        path.symlink_to(kept)
+    elif kind == "directory":
+        path.mkdir()
+    elif hasattr(os, "mkfifo"):
+        os.mkfifo(path)
+    else:
+        pytest.skip("no FIFOs here")
+    look_in_a_thread(scene)
+    look_in_a_thread(scene)
+    assert scene.files() == [path], "not renamed, not removed"
+    assert scene.dead() == [] and "body-of-m1." in kept.read_text()
+    said = [r.getMessage() for r in caplog.records if path.name in r.getMessage()]
+    assert len(said) == 1 and "not a regular file" in said[0]
+
+
+@pytest.mark.parametrize("kind", ["version", "no-version", "bytes", "entry", "nesting"])
+def test_a_file_this_version_did_not_write_is_set_aside_once(scene, caplog, kind):
+    path = orphan(scene)
+    data = json.loads(path.read_text())
+    if kind == "version":
+        data.update(version=2, messages=[])
+    elif kind == "no-version":
+        del data["version"]
+    elif kind == "entry":
+        data["messages"].append("text")
+    path.write_text(json.dumps(data))
+    if kind == "bytes":
+        path.write_bytes(b"\xff\xfe\x00")
+    elif kind == "nesting":
+        path.write_text('{"version": 1, "messages": ' + "[" * 200_000)
+    content = path.read_bytes()
+    scene.look()
+    scene.look()
+    aside = scene.files("unreadable-")
+    assert [p.read_bytes() for p in aside] == [content]
+    assert scene.files() == [] and scene.dead() == []
+    assert len(caplog.records) == 1 and len(warnings(caplog, "cannot be read")) == 1
+
+
+def test_the_pid_in_the_log_comes_from_the_name(scene, caplog):
+    path = orphan(scene)
+    data = json.loads(path.read_text())
+    data["pid"] = "1\nforged line"
+    path.write_text(json.dumps(data))
+    scene.look()
+    (said,) = warnings(caplog, "deferred_process_ended")
+    assert f"process {path.name.split('-')[1]} ended" in said and "forged" not in said
+
+
+# --- What Hermes answers -----------------------------------------------------------
+
+
+@pytest.mark.parametrize("answer", [False, True, 0, -1, "12", 1.5], ids=repr)
+def test_an_answer_that_is_not_a_pid_counts_as_no_answer(monkeypatch, caplog, answer):
+    status = types.ModuleType("gateway.status")
+    status.get_running_pid = lambda *, cleanup_stale: answer
+    package = types.ModuleType("gateway")
+    package.__path__, package.status = [], status
+    monkeypatch.setitem(sys.modules, "gateway", package)
+    monkeypatch.setitem(sys.modules, "gateway.status", status)
+    monkeypatch.setattr(poll_owner, "_gateway_pid", REAL_GATEWAY_PID)
+    log = logging.getLogger("issue248-custody")
+    caplog.set_level(logging.INFO, logger=log.name)
+    owner = poll_owner.PollOwner(log, env={})
+    assert [owner.check() for _ in range(3)] == [poll_owner.Decision(True, "unknown-hermes")] * 3
+    assert len(warnings(caplog, "polling the inbox in this process as before")) == 1
+    assert len(caplog.records) == 1
+
+
+# --- Writes that fail ------------------------------------------------------------------
+
+
+def test_a_failed_dead_letter_is_written_after_another_process_owns_the_inbox(
+    scene, monkeypatch
+):
+    blocker = scene.dir / "dead-letter.jsonl"
+    blocker.mkdir()
+    assert scene.guard.before_tick() is not None
+    scene.journal.hold([message("m1")])
+    scene.guard.after_tick()
+    assert scene.on_disk() == ["m1"]
+    monkeypatch.setattr(poll_owner, "_gateway_pid", os.getppid)
+    assert scene.guard.before_tick() is None
+    blocker.rmdir()
+    assert scene.guard.before_tick() is None
+    assert scene.dead() == [("m1", "turn_not_started")]
+    assert scene.files() == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+def test_a_new_dead_letter_file_is_owner_only_and_an_old_one_keeps_its_mode(scene):
+    path = scene.dir / "dead-letter.jsonl"
+    before = os.umask(0o022)
+    try:
+        autoreply.append_deferred_dead_letters([message("m1")], "why", path=str(path))
+        assert stat.S_IMODE(path.stat().st_mode) == 0o600
+        path.chmod(0o644)
+        autoreply.append_deferred_dead_letters([message("m1")], "why", path=str(path))
+        assert stat.S_IMODE(path.stat().st_mode) == 0o644
+    finally:
+        os.umask(before)
+    assert len(scene.dead()) == 2
+
+
+def test_a_record_that_cannot_be_written_names_what_is_not_on_disk(scene, monkeypatch, caplog):
+    scene.tick(message("m1"))
+
+    def full(*args):
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    text = "could not update the record"
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", full)
+        scene.tick(message("m2", conv="c2"))
+        scene.tick()
+        assert len(warnings(caplog, text)) == 1
+        scene.tick(message("m3", conv="c3"))
+        scene.tick()
+        assert len(warnings(caplog, text)) == 2, "once per set of ids, not per tick"
+        first, second = warnings(caplog, text)
+        assert "ids m2:" in first and "ids m2, m3:" in second, "m1 is on disk"
+        assert "body-of" not in first + second
+    scene.tick()  # a write works
+    assert sorted(scene.on_disk()) == ["m1", "m2", "m3"]
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", full)
+        scene.tick(message("m4", conv="c4"))
+        assert "ids m4:" in warnings(caplog, text)[-1]
+
+
+def test_a_failed_dead_letter_is_said_once_for_each_full_set_of_ids(scene, caplog):
+    (scene.dir / "dead-letter.jsonl").mkdir()
+    many = [message(f"m{i}") for i in range(60)]
+    for last in (message("x"), message("x"), message("y")):
+        # The log names only the first ids, and those are the same three times.
+        scene.journal._unrecorded = []
+        scene.journal.hold([*many, last])
+        scene.guard.after_tick()
+        scene.guard.after_tick()
+    assert len(warnings(caplog, "dead-letter write failed")) == 2

@@ -99,10 +99,39 @@ directory, so forwarding one means copying it into the outbox first.
 These files live in `~/.hermes/ekho-state/`, owner-only (`0600`, directory `0700`):
 
 - `credentials.json` — the agent id and relay secret from enrollment.
-- `deferred-<pid>-<start>-<id>.json` (`0600`, usually absent) — acknowledged messages that have had no turn yet, bodies included. It exists only while a message waits, for example because a teammate holds the conversation floor. If the process ends first, however it ends, the next process that reads the inbox moves them to `dead-letter.jsonl` (reason `deferred_process_ended`) and logs their ids. They get a record there, not a late turn.
+- `deferred-<pid>-<start>-<id>.json` (`0600`, usually absent) — acknowledged messages that are held back, for example because a teammate holds the conversation floor, or that are about to get a turn, bodies included. See [Messages held back when a process ends](#messages-held-back-when-a-process-ends).
+- `dead-letter.jsonl` — messages that were rejected, or were held back and got no turn, bodies included, one per line with the reason. The plugin creates it `0600` and leaves the mode of an existing file alone.
 - `identity.json` — the agent's private Ed25519 seed plus the operator keys it pins, the trust-on-first-use latch and the revocation tombstones. This is the agent's identity on the fleet and its trust root; back it up with the credentials.
 
 `identity.json` is never silently replaced. Every write goes to a sibling temp file, is fsynced and renamed over the real file, so a concurrent reader (the gateway and a spawned reply turn share the directory) sees either the previous or the new complete file, never a torn one. If the file is present but cannot be read as an identity (not JSON, no or malformed seed, unreadable bytes), the plugin keeps it, writes a byte-exact copy beside it as `identity.json.unusable-<timestamp>` (one copy per distinct content, however often the file is retried), logs at error level and **withholds auto-reply** until you restore the file from a backup: the agent stays connected and heartbeating, `ekho_send` still works (unsigned, so peers that require signatures will refuse it), but the inbox is not polled and no inbound message, from the operator or a teammate, wakes a turn, whatever `EKHO_REQUIRE_SIGNED` or the console's operator-trusted toggle says. The loop retries the file every poll interval and resumes on its own once it reads a valid identity; no restart is needed. While withheld it repeats its error line at most once every five minutes. If the file is absent but the agent is already enrolled (a `credentials.json` exists, or `EKHO_AGENT_ID` + `EKHO_AGENT_SECRET` are set), the plugin likewise refuses to mint a new key and withholds auto-reply the same way: restore the file, or set `EKHO_ALLOW_NEW_IDENTITY=1` for one restart only after the operator explicitly chooses first provisioning for an agent confirmed never to have had an identity, or deliberately authorizes a re-key. Remove the setting immediately afterwards. A first enrollment, with nothing enrolled yet, creates the file as before. Withholding starts when loading the file fails, at start-up and on each retry; a loop that is already running keeps the identity it loaded.
+
+### Messages held back when a process ends
+
+A message that is held back, or about to get a turn, is on disk before it is
+acknowledged. It leaves the `deferred-…json` file when its turn's process has
+started or when it is recorded in `dead-letter.jsonl`. If the process ends
+first, by `os._exit` or SIGKILL too, the next process that reads the inbox writes
+the messages in the file to `dead-letter.jsonl` (reason `deferred_process_ended`)
+and logs their ids. They get a record there, not a late turn. What the record
+does and does not say:
+
+- **Normally one record per message.** An interruption at the wrong moment, right
+  after the record was written, can leave a second one.
+- **A record does not prove that there was no turn.** If the process ends in the
+  moment its turn starts, or the file could not be updated, a message that had
+  its turn can be in it. If the process ends before the relay has the
+  acknowledgement, the message is recorded and the relay also delivers it again.
+- **A turn that was started and then ended early leaves no record**, for example
+  when the plugin is stopped or a service manager stops the whole service.
+- **Not covered:** a teammate message withheld by the rate limit or the turn limit
+  is acknowledged without a turn and without a record. The turn limit raises a
+  notice for the operator.
+- **If the state directory cannot be written**, the plugin logs a warning with the
+  message ids (at most 50 per line) and goes on. A message held back then is lost if the process ends.
+- A power cut can lose the newest changes: the file is not fsynced.
+
+A file with such a name that the plugin did not write in this format is renamed
+to `unreadable-…` with a warning; a link or special file is left alone.
 
 ### Peer message strictness
 
@@ -124,10 +153,12 @@ Hermes loads plugins in every process it starts, but only one of them should rea
 the Ekho inbox: reading acknowledges a message, so a short-lived process could
 take one and end before the reply turn. The plugin asks before every poll:
 
-- **The Hermes gateway is running:** the gateway process reads the inbox and no
-  other process does, an interactive session included. The process that holds
-  Hermes' gateway lock counts as the gateway. One that is still starting begins
-  as soon as it has that lock.
+- **The Hermes gateway is running:** the inbox is left to the gateway process, by
+  an interactive session too. If auto-reply is switched off in the gateway, the
+  messages can stay unread on the relay. The process that holds Hermes' gateway
+  lock counts as the gateway, whatever it is: on newer Hermes versions also a TUI
+  gateway that was started directly and, for a while, Hermes' own maintenance. A
+  gateway that is still starting begins as soon as it has that lock.
 - **No gateway is running:** an interactive Hermes terminal session reads the
   inbox, and so does a `hermes serve` / `hermes dashboard` backend on a Hermes
   whose plugin context reports the process role `serve`. If a gateway starts
@@ -135,19 +166,23 @@ take one and end before the reply turn. The plugin asks before every poll:
   holds. Two such sessions open at the same time without a gateway both read, so
   a message can wake a turn in each, as before.
 - **Everything else without a gateway does not read it:** one-shot chats
-  (`-q`, `-z`), cron workers, kanban workers, the TUI gateway, ACP,
+  (`-q`, `-z`), cron workers, kanban workers, a TUI gateway without that lock, ACP,
   `hermes mcp serve`, and a `serve`, dashboard or desktop backend on a Hermes
   that does not report that role. The messages stay unread on the relay and the
-  log has one `NOT reading the inbox` warning. **Run the Hermes gateway
+  log normally has one `NOT reading the inbox` warning; a process that ends within
+  its first 30 seconds may log none. **Run the Hermes gateway
   (`hermes gateway`) if the agent should answer there.**
 - **Several profiles under one home** share this agent and its state directory,
-  but each asks only about its own gateway: two gateways are two readers, and an
-  interactive session of a profile that another profile's gateway serves reads
-  beside it.
+  but each asks only about the gateway of its own home. Two gateways are two
+  readers. Beside a gateway that serves several profiles, an interactive session
+  of one of them does not read if that gateway locks the home of each profile, as
+  newer Hermes versions do; otherwise it reads beside it.
 - **Containers that share one home:** a gateway in one is noticed in the others by
-  its lock, if the shared file system supports locks between them. Where it does
-  not, or without a gateway, each may read the inbox: set
-  `EKHO_AUTOREPLY_DISABLE=1` in all but one.
+  its lock, if the shared file system supports locks between them. If it does not
+  pass them on, or without a gateway, each may read the inbox: set
+  `EKHO_AUTOREPLY_DISABLE=1` in all but one. If locks fail there altogether,
+  Hermes may report the lock as held although nobody holds it. An interactive
+  session then does not read the inbox and logs the warning.
 - **`plugins.isolation: host`:** the plugin host that the gateway starts reads
   the inbox. One that runs behind a `plugins.host.launcher`, or that belongs to
   an interactive session, does not, and logs a warning.

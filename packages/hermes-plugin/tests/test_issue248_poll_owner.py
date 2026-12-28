@@ -135,6 +135,12 @@ def _child_main(cfg):
             )
 
         def ack_messages(self, acks):
+            # What a kill at this very moment would leave behind.
+            state = Path.home() / ".hermes" / "ekho-state"
+            on_disk = "".join(p.read_text() for p in state.glob("deferred-*.json"))
+            event("ack-asked", recorded=[
+                a["message_id"] for a in acks if f"body-of-{a['message_id']}." in on_disk
+            ])
             for ack in acks:
                 (root / "acked" / ack["message_id"]).touch()
             event("ack", ids=[a["message_id"] for a in acks])
@@ -148,14 +154,40 @@ def _child_main(cfg):
         def release_floor(self, conversation_id):
             pass
 
-    def spawn(cmd, env):
+    def report_turn(cmd):
         prompt = cmd[-1]
         ids = [p.name for p in sorted((root / "inbox").iterdir()) if f"body-of-{p.name}." in prompt]
         event("turn", ids=ids)
-        if cfg.get("spawn_fails"):
-            raise OSError("no process for you")
-        if cfg.get("long_turn"):
-            wait_for("turn-ends")
+
+    def spawn(cmd, env):
+        report_turn(cmd)
+
+    if cfg.get("long_turn"):
+        # A real process, started by the plugin's own spawn: an injected one counts
+        # as started only when it returns. It ends by itself or with the test.
+        waiter = (
+            "import os, sys, time\n"
+            f"end = time.monotonic() + {CHILD_LIFE_S}\n"
+            "while time.monotonic() < end and not os.path.exists(sys.argv[1]): time.sleep(0.05)"
+        )
+        autoreply.build_oneshot_command = lambda prompt, **kw: [
+            sys.executable, "-c", waiter, str(root / "turn-ends"), prompt
+        ]
+        real_spawn = autoreply._default_spawn
+
+        def default_spawn(cmd, env, *, on_started=None, **kw):
+            def started():
+                if on_started is not None:
+                    on_started()
+                report_turn(cmd)
+
+            if on_started is None:  # before #248 there was nobody to tell
+                report_turn(cmd)
+                return real_spawn(cmd, env, **kw)
+            return real_spawn(cmd, env, on_started=started, **kw)
+
+        autoreply._default_spawn = default_spawn
+        spawn = None
 
     if cfg.get("fails_for"):
         real_build = autoreply.build_prompt
@@ -173,6 +205,16 @@ def _child_main(cfg):
         # The real spawn, so that "never started" is what it says.
         autoreply.resolve_python_exe = lambda env=None: str(root / "no-such-python")
         spawn = None
+
+    real_join = threading.Thread.join
+
+    def join(thread, timeout=None):
+        if thread.name != "ekho-autoreply":
+            return real_join(thread, timeout)
+        event("stop-runs")  # stop() has raised its flag and waits for the loop
+        return real_join(thread, LIMIT_S)
+
+    threading.Thread.join = join
 
     start = autoreply.start_autoreply
     fakes = {"log": log, "poll_interval_s": POLL_S, "spawn": spawn, "peer_enabled": True}
@@ -253,6 +295,7 @@ class Box:
         proc.wait(timeout=LIMIT_S)
 
     def teardown(self):
+        (self.root / "turn-ends").touch()
         for proc in self.children:
             if proc.poll() is None:
                 proc.kill()
@@ -530,7 +573,12 @@ def test_the_real_gateway_status_answers_and_keeps_its_files(box):
     # A holder of the real lock that Hermes does not recognise as a gateway.
     holder = subprocess.Popen(
         [sys.executable, "-c", "import sys, gateway.status as s\n"
-         "print(s.acquire_gateway_runtime_lock(), flush=True)\nsys.stdin.read()"],
+         "import time\n"
+         # Another process that only looks takes this lock for an instant.
+         f"end = time.monotonic() + {LIMIT_S}\n"
+         "while not (got := s.acquire_gateway_runtime_lock()) and time.monotonic() < end:\n"
+         "    time.sleep(0.01)\n"
+         "print(got, flush=True)\nsys.stdin.read()"],
         env={**os.environ, "HOME": str(box.home), "HERMES_HOME": str(box.home / ".hermes")},
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     )
@@ -603,6 +651,7 @@ def test_a_message_acked_but_not_yet_stashed_is_recorded_too(box):
     box.gateway_is(first.pid)
     box.send("m1")
     box.wait(lambda: box.events("ack") and box.events("floor"), "the ack")
+    assert [e["recorded"] for e in box.events("ack-asked")] == [["m1"]], "recorded before the ack"
     box.end(first, "first", "SIGKILL")
     (box.root / "floor-hangs").unlink()
     second = box.start("second")
@@ -684,6 +733,7 @@ def test_a_stash_made_while_stop_runs_is_recorded_by_stop(box):
     box.send("m1")
     box.wait(lambda: box.events("floor"), "the tick to ask for the floor")
     (box.root / "tell-first").write_text("stop")
+    box.wait(lambda: box.events("stop-runs"), "stop() to wait for the loop")
     (box.root / "floor-answers").touch()  # busy: the tick stashes now
     first.wait(timeout=LIMIT_S)
     assert box.dead_ids() == ["m1"]

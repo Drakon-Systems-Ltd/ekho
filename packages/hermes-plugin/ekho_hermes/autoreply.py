@@ -626,7 +626,7 @@ def stash_deferred(
     conversation cap pushed out (``deferred_evicted_cap``). Both used to vanish
     without a turn, a log or a record — the per-conversation one silently, in
     the slice below."""
-    existing = state.deferred_by_conversation.pop(conversation_id, None) or {}
+    existing = state.deferred_by_conversation.get(conversation_id) or {}
     by_key: Dict[Tuple[Any, str], Dict[str, Any]] = {}
     for e in existing.get("entries", []) or ():
         by_key[held_key(e["message"])] = {
@@ -656,9 +656,10 @@ def stash_deferred(
         drops.append(
             DeferredDrop(conversation_id, overflowed, DEFERRED_OVERFLOW_REASON)
         )
-    state.deferred_by_conversation[conversation_id] = build_stash(
-        merged, existing.get("first_deferred_at", now)
-    )
+    stash = build_stash(merged, existing.get("first_deferred_at", now))
+    # Out and in again: a merged stash is the newest in the FIFO order.
+    state.deferred_by_conversation.pop(conversation_id, None)
+    state.deferred_by_conversation[conversation_id] = stash
     while len(state.deferred_by_conversation) > DEFERRED_CONVERSATION_CAP:
         victim = next(iter(state.deferred_by_conversation))
         victim_stash = state.deferred_by_conversation.pop(victim)
@@ -718,9 +719,9 @@ def take_expired_deferred(
 
 
 def clear_deferred(state: AutoReplyState, conversation_id: str) -> None:
-    """Drop a conversation's stash. Only ever called once the stash has actually
-    been DELIVERED — by the turn that carried it (see ``merge_covered_stashes``)
-    or by the retry path that spawned it."""
+    """Drop a conversation's stash: its dead letter is written, or could not be
+    and the journal keeps the messages. A stash whose turn has started is dropped
+    by ``journal.turn_started``."""
     state.deferred_by_conversation.pop(conversation_id, None)
 
 
@@ -738,7 +739,7 @@ def merge_covered_stashes(
     entirely) was enough to bin a peer message that was still waiting for it —
     and if that spawn failed the cleared stash was unrecoverable (#78). The
     held-back messages now ride along in the same turn, oldest first, deduped
-    by ``held_key``, and the stash is cleared only after the spawn returns.
+    by ``held_key``, and the stash is cleared only once the turn has started.
 
     Returns ``(messages, verifications, covered_conversation_ids, deferred)``.
     ``deferred`` is the prompt marker — the wait of the longest-held covered
@@ -1152,7 +1153,11 @@ def append_dead_letters(
                 }
             )
         )
-    with open(target, "a", encoding="utf-8") as fh:
+    # It holds message bodies: owner-only when created here. The mode of a file
+    # that exists is its owner's choice.
+    with open(
+        target, "a", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)
+    ) as fh:
         fh.write("\n".join(lines) + "\n")
 
 
@@ -1162,7 +1167,7 @@ def append_deferred_dead_letters(
     *,
     path: Optional[str] = None,
     log: Optional[logging.Logger] = None,
-    on_failure: Callable[[Sequence[Any]], None] = lambda messages: None,
+    on_failure: Callable[[Sequence[Any], str], None] = lambda messages, reason: None,
 ) -> None:
     """Dead-letter a deferred stash that will never get its ordinary turn.
 
@@ -1179,7 +1184,7 @@ def append_deferred_dead_letters(
         (log or logger).warning(
             "[ekho-autoreply] deferred dead-letter write failed (%s): %s", reason, exc
         )
-        on_failure(messages)
+        on_failure(messages, reason)
 
 
 # --- Prompt + command construction -----------------------------------------
@@ -1914,6 +1919,9 @@ def process_inbox_once(
         return {"polled": 0, "real": 0, "kept": 0, "spawned": 0, "acked": 0}
     if now is None:
         now = time.monotonic()
+    if spawn is None:
+        def spawn(cmd: List[str], env: Dict[str, str]) -> None:
+            _default_spawn(cmd, env, on_started=state.journal.turn_started)
 
     inbox = client.get_inbox()
     messages = list(getattr(inbox, "messages", []) or [])
@@ -2117,6 +2125,25 @@ def process_inbox_once(
             stash["attachments_prepared"] = True
         return stash["local_attachments"]
 
+    def _run_turn(carried: Sequence[str], *args: Any, **kwargs: Any) -> None:
+        """``trigger_turn`` for a turn that carries the stashes of ``carried``.
+        They stay in memory and on disk until the turn's process has started, and
+        leave both then (#248). Raises only when it never started: after the start
+        its messages have had their turn, whatever goes wrong with watching it."""
+        journal = state.journal
+        journal.covering(state.deferred_by_conversation, carried)
+        try:
+            trigger_turn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            if not journal.started:
+                raise
+            log.warning(
+                "[ekho-autoreply] a reply turn started, but its end could not be "
+                "observed: %s", exc,
+            )
+        # An injected spawn has no moment of its own: it returned, so it started.
+        journal.turn_started()
+
     def _retry_deferred_turn() -> int:
         """Deferred-retry: a conversation deferred to a floor holder is retried
         on later ticks — its messages were consumed + acked, so the stash is
@@ -2135,24 +2162,27 @@ def process_inbox_once(
             local_attachments = _prepared_stash_attachments(stash)
             try:
                 res = acquire(conv, FLOOR_TTL_SECONDS) or {}
+                granted = bool(res.get("granted"))
             except Exception as exc:  # noqa: BLE001 — keep the stash, retry later
                 log.debug("[ekho-autoreply] deferred-retry acquire failed for %s: %s", conv, exc)
                 continue
-            if not bool(res.get("granted")):
+            if not granted:
                 continue  # still held — keep waiting
-            clear_deferred(state, conv)
             log.info(
                 "[ekho-autoreply] deferred conversation %s floor is free — "
                 "running the held-back turn (%d msg(s))", conv, len(stash["messages"]),
             )
-            tail = res.get("conversation_tail")
-            base_hist = getattr(inbox, "conversation_history", None) or {}
-            hist = {**base_hist, **({conv: tail} if isinstance(tail, list) else {})}
-            used = state.peer_turns_by_conversation.get(conv, 0)
-            conv_budget = effective_conversation_budget(inbox, conv, eff_budget, peer_turn_budget)
             state.in_flight = True
             try:
-                trigger_turn(
+                tail = res.get("conversation_tail")
+                base_hist = getattr(inbox, "conversation_history", None) or {}
+                hist = {**base_hist, **({conv: tail} if isinstance(tail, list) else {})}
+                used = state.peer_turns_by_conversation.get(conv, 0)
+                conv_budget = effective_conversation_budget(
+                    inbox, conv, eff_budget, peer_turn_budget
+                )
+                _run_turn(
+                    [conv],
                     stash["messages"],
                     operator_trusted,
                     local_attachments=local_attachments,
@@ -2183,9 +2213,8 @@ def process_inbox_once(
                 )
                 spawned_retry = 1
             except Exception as exc:  # noqa: BLE001
-                # The stash is already out of the map and the messages were
-                # acked: a turn that never started must leave a record, not a
-                # gap (#78).
+                # The messages were acked: a turn that never started must leave
+                # a record, not a gap (#78).
                 log.warning(
                     "[ekho-autoreply] deferred-retry turn for %s failed to spawn "
                     "(%s) — dead-lettering %d msg(s)",
@@ -2200,6 +2229,7 @@ def process_inbox_once(
                     log=log,
                     on_failure=state.journal.keep,
                 )
+                clear_deferred(state, conv)
                 spawned_retry = 0
             finally:
                 state.in_flight = False
@@ -2222,13 +2252,10 @@ def process_inbox_once(
             return 0
         conv = expired[0]
         # Prepare (download) while the stash, its entries and stored verdicts
-        # are still queued; only then take it for delivery. Taking first meant
-        # a cold stash (no memo, e.g. rebuilt by a fresh-message merge) did its
-        # downloads after it had already left the deferred map (#114 r2).
-        local_attachments = _prepared_stash_attachments(
-            state.deferred_by_conversation[conv]
-        )
-        stash = state.deferred_by_conversation.pop(conv)
+        # are still queued (#114 r2). It stays queued until its turn has started
+        # or its dead letter is written (#248).
+        stash = state.deferred_by_conversation[conv]
+        local_attachments = _prepared_stash_attachments(stash)
         waited_s = max(0.0, now - stash["first_deferred_at"])
         log.warning(
             "[ekho-autoreply] deferred conversation %s exceeded retry window "
@@ -2237,11 +2264,14 @@ def process_inbox_once(
             waited_s,
             len(stash["messages"]),
         )
-        used = state.peer_turns_by_conversation.get(conv, 0)
-        conv_budget = effective_conversation_budget(inbox, conv, eff_budget, peer_turn_budget)
         state.in_flight = True
         try:
-            trigger_turn(
+            used = state.peer_turns_by_conversation.get(conv, 0)
+            conv_budget = effective_conversation_budget(
+                inbox, conv, eff_budget, peer_turn_budget
+            )
+            _run_turn(
+                [conv],
                 stash["messages"],
                 operator_trusted,
                 local_attachments=local_attachments,
@@ -2285,6 +2315,7 @@ def process_inbox_once(
                 log=log,
                 on_failure=state.journal.keep,
             )
+            clear_deferred(state, conv)
             return 0
         finally:
             state.in_flight = False
@@ -2458,13 +2489,13 @@ def process_inbox_once(
                 len(cover_deferred["held_message_ids"]),
                 len(covered_convs),
             )
-        base_hist = getattr(inbox, "conversation_history", None) or {}
-        fresh_hist = {**base_hist, **tails}
-        local_attachments = _predownload(turn_messages)
-        state.journal.covering(covered_convs)
         state.in_flight = True
         try:
-            trigger_turn(
+            base_hist = getattr(inbox, "conversation_history", None) or {}
+            fresh_hist = {**base_hist, **tails}
+            local_attachments = _predownload(turn_messages)
+            _run_turn(
+                covered_convs,
                 turn_messages,
                 operator_trusted,
                 local_attachments=local_attachments,
@@ -2482,10 +2513,6 @@ def process_inbox_once(
                 snapshot_verifier=snapshot_verifier,
             )
             spawned = 1
-            # The stash left memory via a TURN — the only safe moment to clear
-            # it. Before the spawn, a failure here binned it for good.
-            for conv in covered_convs:
-                clear_deferred(state, conv)
         except Exception as exc:  # noqa: BLE001
             log.warning("[ekho-autoreply] turn trigger failed: %s", exc)
             if covered_convs:
@@ -2612,8 +2639,7 @@ def start_autoreply(
                 cmd, env, proc_holder=proc_holder, on_started=guard.turn_started
             )
         else:
-            guard.turn_started()
-            spawn(cmd, env)
+            spawn(cmd, env)  # started when it returns: _run_turn
 
     def _loop() -> None:
         while not stop_event.is_set():

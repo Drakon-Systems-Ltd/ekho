@@ -16,22 +16,30 @@ reused pid is not mistaken for the owner. A pid says nothing across containers
 (or hosts) that share the directory, so the owner also holds a lock on its file,
 which the kernel drops however the process ends; there the lock decides.
 
-Not covered: a process killed between appending the dead-letter records and
-removing the file (two adjacent calls) leaves the file, and the messages are
-recorded a second time. The other order would lose them.
+A message leaves this custody, memory and file, when its turn's process has
+started or its dead letter is written, and at no other moment.
+
+Not covered, because the other order would lose messages: a process killed
+between appending the dead-letter records and removing the file leaves the file,
+and its messages are recorded a second time. One killed between starting a turn
+and updating the file leaves a record of messages that had their turn.
 """
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
 import re
 import secrets
+import stat
 import sys
 import time
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import (
+    Any, Callable, Dict, FrozenSet, Iterable, List, NamedTuple, Optional, Sequence, Set, Tuple
+)
 
 try:
     import fcntl
@@ -44,6 +52,8 @@ PROCESS_ENDED_REASON = "deferred_process_ended"
 LOOP_STOPPED_REASON = "deferred_loop_stopped"
 TURN_NOT_STARTED_REASON = "turn_not_started"
 RECOVERY_INTERVAL_S = 60.0
+# A writer in another container has its .tmp unlocked only for an instant.
+FOREIGN_TMP_MIN_AGE_S = 600.0
 
 _VERSION = 1
 _NAME = re.compile(r"^deferred-(\d+)-([A-Za-z0-9.]+)-[0-9a-f]{8}\.json(\.tmp)?$")
@@ -120,36 +130,29 @@ def _same_start(a: str, b: str) -> bool:
     return False
 
 
-def _try_lock(fd: int) -> bool:
-    """False when another process holds it, or when locks do not work here."""
+# What one attempt to lock a file says.
+_LOCKED, _HELD, _NO_LOCKS = "locked", "held", "no locks here"
+
+
+def _try_lock(fd: int) -> str:
     if fcntl is None:
-        return False
+        return _NO_LOCKS
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except OSError:
-        return False
+        return _LOCKED
+    except OSError as exc:
+        held = exc.errno in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES)
+        return _HELD if held else _NO_LOCKS
 
 
-def _lock_is_free(path: str) -> bool:
-    """Nobody holds the file now at ``path``. An owner locks each new version
-    before it takes the name, so a free lock on that very file means no owner."""
-    try:
-        fd = os.open(path, os.O_RDWR)
-    except FileNotFoundError:
-        return False
-    try:
-        return _try_lock(fd) and os.path.samestat(os.fstat(fd), os.stat(path))
-    except FileNotFoundError:
-        return False
-    finally:
-        os.close(fd)
+def _is_foreign(start: str) -> bool:
+    """The pid in the name belongs to another container, host or boot, so it
+    says nothing here and only the lock can."""
+    return start.count(".") == 2 and start.rpartition(".")[0] != _pid_space()
 
 
-def owner_is_gone(pid: int, start: str, path: str) -> bool:
-    """True only when the process that owns ``path`` has certainly ended."""
-    if start.count(".") == 2 and start.rpartition(".")[0] != _pid_space():
-        return _lock_is_free(path)
+def _has_ended(pid: int, start: str) -> bool:
+    """True only when that process of our own pid space has certainly ended."""
     current = process_start(pid)
     if current is None:
         return True
@@ -158,19 +161,67 @@ def owner_is_gone(pid: int, start: str, path: str) -> bool:
     return not _same_start(current, start)
 
 
+class _NotAPlainFile(Exception):
+    """A link, FIFO, directory, ...: the plugin never made that."""
+
+
+def _open_plain(path: str) -> int:
+    """Open a regular file without following a link and without blocking."""
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise _NotAPlainFile
+    flags = os.O_RDWR
+    for name in ("O_NOFOLLOW", "O_NONBLOCK", "O_BINARY"):  # not all on every platform
+        flags |= getattr(os, name, 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise _NotAPlainFile from exc
+        raise
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise _NotAPlainFile
+    return fd
+
+
+def _still_named(path: str, fd: int) -> bool:
+    try:
+        return os.path.samestat(os.fstat(fd), os.lstat(path))
+    except FileNotFoundError:
+        return False
+
+
 # --- The journal ---------------------------------------------------------------
 
 
 class NullJournal:
-    """What a tick outside a loop uses: nothing outlives it anyway."""
+    """What a tick outside a loop uses: nothing outlives it anyway. It still says
+    when a stash leaves memory: when the turn that carries it has started."""
+
+    def __init__(self) -> None:
+        self.started = False
+        self._stashes: Dict[str, Any] = {}
+        self._covering: Tuple[str, ...] = ()
 
     def hold(self, messages: Iterable[Any]) -> None: ...
 
-    def covering(self, conversation_ids: Iterable[str]) -> None: ...
-
-    def keep(self, messages: Iterable[Any]) -> None: ...
+    def keep(self, messages: Iterable[Any], reason: str = TURN_NOT_STARTED_REASON) -> None: ...
 
     def settle_tick(self) -> None: ...
+
+    def covering(self, stashes: Dict[str, Any], conversation_ids: Iterable[str]) -> None:
+        """The next turn carries these stashes."""
+        self.started = False
+        self._stashes = stashes
+        self._covering = tuple(conversation_ids)
+
+    def turn_started(self) -> None:
+        """The turn's process runs: the messages it carries have had their turn,
+        also when something later cuts that turn short."""
+        self.started = True
+        for conversation_id in self._covering:
+            self._stashes.pop(conversation_id, None)
+        self._covering = ()
 
 
 def state_dir() -> str:
@@ -191,7 +242,25 @@ def _id_list(messages: Sequence[Any]) -> str:
     return ", ".join(ids) + (f" and {more} more" if more > 0 else "")
 
 
-class DeferredJournal:
+def _ids(messages: Iterable[Any]) -> FrozenSet[str]:
+    return frozenset(str(getattr(m, "message_id", None)) for m in messages)
+
+
+class _Claim:
+    """A file of an ended process that is now ours."""
+
+    def __init__(self, fd: Optional[int], pid: int) -> None:
+        self.fd = fd  # locked, and open until the file is gone; None without fcntl
+        self.pid = pid  # of the process that ended
+        self.recorded = False
+
+
+class _Unrecorded(NamedTuple):
+    message: Any
+    reason: str
+
+
+class DeferredJournal(NullJournal):
     """One loop's file, and the recovery of files other processes left behind."""
 
     def __init__(
@@ -201,6 +270,7 @@ class DeferredJournal:
         log: Optional[logging.Logger] = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
+        super().__init__()
         self._state = state
         self._log = log or logger
         self._clock = clock
@@ -209,17 +279,15 @@ class DeferredJournal:
         self._path: Optional[str] = None
         self._lock_fd: Optional[int] = None
         self._written: Tuple[Any, ...] = ()
-        self._write_failing = False
+        self._unsynced_said: Set[FrozenSet[str]] = set()  # until a write works again
         # Acked (or about to be) in the running tick, with no turn yet.
         self._in_hand: List[Any] = []
         # Ended without a turn, and their dead letter could not be written yet.
-        self._unrecorded: List[Any] = []
-        # Conversations whose stash the coming turn carries.
-        self._covering: Set[str] = set()
+        self._unrecorded: List[_Unrecorded] = []
         self._next_recovery: Optional[float] = None
-        self._claims: Dict[str, int] = {}  # path -> locked fd
-        self._recorded: Set[str] = set()
-        self._failures_said: Set[Tuple[str, str]] = set()  # until a write works again
+        self._claims: Dict[str, _Claim] = {}  # by path
+        self._ignored: Set[str] = set()  # names that are not plain files, said once
+        self._failures_said: Set[FrozenSet[str]] = set()  # until a write works again
 
     # -- what is owed a turn or a record
 
@@ -228,11 +296,10 @@ class DeferredJournal:
         from .autoreply import held_key
 
         owed = {}
-        for conv, stash in self._state.deferred_by_conversation.items():
-            if conv not in self._covering:
-                for message in stash.get("messages") or ():
-                    owed.setdefault(held_key(message), message)
-        for message in (*self._in_hand, *self._unrecorded):
+        for stash in self._state.deferred_by_conversation.values():
+            for message in stash.get("messages") or ():
+                owed.setdefault(held_key(message), message)
+        for message in (*self._in_hand, *(u.message for u in self._unrecorded)):
             owed.setdefault(held_key(message), message)
         return list(owed.items())
 
@@ -242,17 +309,12 @@ class DeferredJournal:
         self._in_hand = list(messages)
         self._sync()
 
-    def covering(self, conversation_ids: Iterable[str]) -> None:
-        """The next turn carries these stashes; they leave memory only after it."""
-        self._covering = set(conversation_ids)
-
-    def keep(self, messages: Iterable[Any]) -> None:
+    def keep(self, messages: Iterable[Any], reason: str = TURN_NOT_STARTED_REASON) -> None:
         """Their dead letter could not be written: keep them, try again."""
-        self._unrecorded.extend(messages)
+        self._unrecorded.extend(_Unrecorded(m, reason) for m in messages)
 
     def turn_started(self) -> None:
-        """The turn's process runs: the messages it carries have had their turn,
-        also when something later cuts that turn short."""
+        super().turn_started()
         self._in_hand = []
         self._sync()
 
@@ -261,48 +323,57 @@ class DeferredJournal:
         started (the tick or the spawn failed), and nothing else holds it."""
         from .autoreply import held_key
 
-        self._covering = set()
-        ended = self._unrecorded + self._in_hand
-        self._in_hand, self._unrecorded = [], []
+        ended = self._unrecorded + [
+            _Unrecorded(m, TURN_NOT_STARTED_REASON) for m in self._in_hand
+        ]
         if ended:
-            stashed = {key for key, _message in self._owed()}
-            lost = [m for m in ended if held_key(m) not in stashed]
-            if lost and self._record(lost, TURN_NOT_STARTED_REASON):
-                self._log.warning(
-                    "[ekho-autoreply] the turn for %d acknowledged message(s) never "
-                    "started; dead-lettered (%s): %s",
-                    len(lost),
-                    TURN_NOT_STARTED_REASON,
-                    _id_list(lost),
-                )
+            stashed = {
+                held_key(m)
+                for stash in self._state.deferred_by_conversation.values()
+                for m in stash.get("messages") or ()
+            }
+            lost = [u for u in ended if held_key(u.message) not in stashed]
+            if not lost or self._record(lost):
+                self._unrecorded = []
+                if lost:
+                    self._log.warning(
+                        "[ekho-autoreply] the turn for %d acknowledged message(s) never "
+                        "started; dead-lettered (%s): %s",
+                        len(lost),
+                        _reasons(lost),
+                        _id_list([u.message for u in lost]),
+                    )
             else:
                 self._unrecorded = lost
+            self._in_hand = []
         self._sync()
 
     def close(self) -> None:
         """Dead-letter what is still held back. On failure the file stays, and
         the next process that polls recovers it."""
         self.settle_tick()
-        owed = [message for _key, message in self._owed()]
-        if not owed:
-            return
-        if not self._record(owed, LOOP_STOPPED_REASON):
+        self._next_recovery = None
+        self.recover_orphans(claimed_only=True)
+        if self._unrecorded:
+            return  # that write failed a moment ago
+        owed = [_Unrecorded(message, LOOP_STOPPED_REASON) for _key, message in self._owed()]
+        if not owed or not self._record(owed):
             return
         self._log.warning(
             "[ekho-autoreply] stopped while holding back %d message(s) that had no turn; "
             "dead-lettered (%s): %s",
             len(owed),
             LOOP_STOPPED_REASON,
-            _id_list(owed),
+            _id_list([u.message for u in owed]),
         )
         self._state.deferred_by_conversation.clear()
-        self._unrecorded = []
         self._sync()
 
     # -- the file
 
     def _sync(self) -> None:
         """Make the file say what is owed. Never raises."""
+        owed: List[Tuple[Any, Any]] = []
         try:
             owed = self._owed()
             keys = tuple(key for key, _message in owed)
@@ -313,13 +384,25 @@ class DeferredJournal:
             else:
                 self._remove()
             self._written = keys
-            self._write_failing = False
+            self._unsynced_said.clear()
         except Exception as exc:  # noqa: BLE001 — must not break a tick or an exit
-            if not self._write_failing:
-                self._write_failing = True
+            missing = [message for key, message in owed if key not in self._written]
+            if _ids(missing) in self._unsynced_said:  # retried every tick
+                return
+            self._unsynced_said.add(_ids(missing))
+            if missing:
                 self._log.warning(
                     "[ekho-autoreply] could not update the record of held-back messages "
-                    "(retrying every tick); they would be lost if this process ended now: %s",
+                    "(will retry); %d message(s) are not on disk and would be lost if this "
+                    "process ended now, ids %s: %s",
+                    len(missing),
+                    _id_list(missing),
+                    exc,
+                )
+            else:
+                self._log.warning(
+                    "[ekho-autoreply] could not update the record of held-back messages "
+                    "(will retry); it may name messages that are no longer held back: %s",
                     exc,
                 )
 
@@ -343,22 +426,21 @@ class DeferredJournal:
         }
         tmp = self._path + ".tmp"
         _unlink(tmp)  # a leftover of a failed write; O_EXCL below keeps 0600 certain
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd: Optional[int] = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            _try_lock(fd)  # before there is anything to read, and kept
+            with os.fdopen(fd, "w", encoding="utf-8", closefd=False) as fh:
                 json.dump(payload, fh)
-            lock_fd = os.open(tmp, os.O_RDWR)
-        except BaseException:
-            _unlink(tmp)
-            raise
-        try:
-            _try_lock(lock_fd)
+            if fcntl is None:  # Windows renames no file that is open
+                os.close(fd)
+                fd = None
             os.replace(tmp, self._path)
         except BaseException:
-            os.close(lock_fd)
+            if fd is not None:
+                os.close(fd)
             _unlink(tmp)
             raise
-        self._swap_lock(lock_fd)
+        self._swap_lock(fd)
 
     def _swap_lock(self, fd: Optional[int]) -> None:
         previous, self._lock_fd = self._lock_fd, fd
@@ -371,34 +453,41 @@ class DeferredJournal:
             self._path = None
             self._swap_lock(None)
 
-    def _record(self, messages: Sequence[Any], reason: str) -> bool:
+    def _record(self, ended: Sequence[_Unrecorded]) -> bool:
         from .autoreply import append_dead_letters
 
-        verdict = SimpleNamespace(reason=reason, kind="deferred", key_id=None)
         try:
             _end_torn_line()
-            append_dead_letters([(m, verdict) for m in messages])
+            append_dead_letters(
+                [
+                    (u.message, SimpleNamespace(reason=u.reason, kind="deferred", key_id=None))
+                    for u in ended
+                ]
+            )
             self._failures_said.clear()
             return True
         except Exception as exc:  # noqa: BLE001
-            ids = _id_list(messages)
-            if (reason, ids) not in self._failures_said:  # retried every tick
-                self._failures_said.add((reason, ids))
+            messages = [u.message for u in ended]
+            if _ids(messages) not in self._failures_said:  # retried every tick
+                self._failures_said.add(_ids(messages))
                 self._log.warning(
                     "[ekho-autoreply] dead-letter write failed (%s) for %d message(s), "
                     "will retry; ids %s: %s",
-                    reason,
+                    _reasons(ended),
                     len(messages),
-                    ids,
+                    _id_list(messages),
                     exc,
                 )
             return False
 
     # -- files of processes that ended
 
-    def recover_orphans(self) -> None:
+    def recover_orphans(self, *, claimed_only: bool = False) -> None:
         """Turn files whose process is gone into dead-letter records. Looks at
-        most once per ``RECOVERY_INTERVAL_S``. Never raises."""
+        most once per ``RECOVERY_INTERVAL_S``. Never raises. ``claimed_only``: just
+        finish what this process has already taken over."""
+        if claimed_only and not self._claims:
+            return
         now = self._clock()
         if self._next_recovery is not None and now < self._next_recovery:
             return
@@ -414,49 +503,91 @@ class DeferredJournal:
             )
             return
         for name in names:
+            path = os.path.join(directory, name)
             try:
-                self._recover(directory, name)
+                if path in self._claims:
+                    self._finish(path)
+                elif not claimed_only and name not in self._ignored:
+                    claimed = self._claim(directory, name)
+                    if claimed is not None:
+                        self._finish(claimed)
+            except _NotAPlainFile:
+                self._ignored.add(name)
+                self._log.warning(
+                    "[ekho-autoreply] %s has the name of a record of held-back messages but "
+                    "is not a regular file; it is ignored",
+                    path,
+                )
             except Exception as exc:  # noqa: BLE001 — one bad file must not hide the rest
                 self._log.warning(
                     "[ekho-autoreply] could not recover %s (will retry): %s", name, exc
                 )
 
-    def _recover(self, directory: str, name: str) -> None:
+    def _claim(self, directory: str, name: str) -> Optional[str]:
+        """Take over the file of a process that ended: its new path, or None when
+        it is not ours to take. Locked before the rename and until it is gone, so
+        nobody can take it from a claimant that is merely slow."""
         match = _NAME.match(name)
         if match is None:
-            return
+            return None
+        pid, foreign = int(match.group(1)), _is_foreign(match.group(2))
+        if not foreign and not _has_ended(pid, match.group(2)):
+            return None
         path = os.path.join(directory, name)
-        if path not in self._claims:
-            pid = int(match.group(1))
-            if not owner_is_gone(pid, match.group(2), path):
-                return
+        try:
+            fd: Optional[int] = _open_plain(path)
+        except FileNotFoundError:
+            return None  # its owner or another process was faster
+        try:
+            lock = _try_lock(fd)
+            if lock == _HELD or (foreign and lock == _NO_LOCKS) or not _still_named(path, fd):
+                return None
             if match.group(3):
-                _unlink(path)  # never renamed into place: its file has the last good state
-                return
+                # Never renamed into place: the file it was for has the last good
+                # state. A live foreign writer may be about to lock it.
+                old = time.time() - os.fstat(fd).st_mtime > FOREIGN_TMP_MIN_AGE_S
+                if foreign and not old:
+                    return None
+                if fcntl is None:
+                    os.close(fd)
+                    fd = None
+                _unlink(path)
+                return None
+            if fcntl is None:  # Windows renames no file that is open
+                os.close(fd)
+                fd = None
             claimed = self._own_name(directory)
             try:
                 os.rename(path, claimed)
             except FileNotFoundError:
-                return  # another process claimed it first
-            path = claimed
-            self._claims[path] = os.open(path, os.O_RDWR)
-            _try_lock(self._claims[path])
-        if path not in self._recorded and not self._dead_letter_file(path):
-            return  # still claimed, tried again at the next look
+                return None  # without a lock: another process claimed it first
+            self._claims[claimed] = _Claim(fd, pid)
+            fd = None
+            return claimed
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+    def _finish(self, path: str) -> None:
+        """Record a claimed file and remove it. Kept and tried again at the next
+        look when that fails."""
+        claim = self._claims[path]
+        if not claim.recorded:
+            if not self._dead_letter_file(path):
+                return
+            claim.recorded = True
         _unlink(path)
-        os.close(self._claims.pop(path))
-        self._recorded.discard(path)
+        del self._claims[path]
+        if claim.fd is not None:
+            os.close(claim.fd)
 
     def _dead_letter_file(self, path: str) -> bool:
         """True when the file has served its purpose and can go."""
-        with open(path, encoding="utf-8") as fh:
-            raw = fh.read()
+        claim = self._claims[path]
+        raw = _read(path, claim.fd)
         try:
-            data = json.loads(raw)
-            pid, messages = data["pid"], data["messages"]
-            if not isinstance(messages, list):
-                raise ValueError("messages is not a list")
-        except (ValueError, KeyError, TypeError) as exc:
+            messages = _parse(raw)
+        except (ValueError, RecursionError) as exc:
             aside = os.path.join(os.path.dirname(path), f"unreadable-{os.path.basename(path)}")
             os.rename(path, aside)
             self._log.warning(
@@ -468,20 +599,52 @@ class DeferredJournal:
             return True
         # _message_snapshot returns a namespace's own dict, so the dead letter
         # has the shape it would have had in the process that ended.
-        revived = [SimpleNamespace(**m) if isinstance(m, dict) else m for m in messages]
+        revived = [SimpleNamespace(**m) for m in messages]
         if revived:
-            if not self._record(revived, PROCESS_ENDED_REASON):
+            if not self._record([_Unrecorded(m, PROCESS_ENDED_REASON) for m in revived]):
                 return False
-            self._recorded.add(path)
             self._log.warning(
-                "[ekho-autoreply] process %s ended while holding %d message(s) that had no "
-                "turn; dead-lettered (%s): %s",
-                pid,
+                "[ekho-autoreply] process %d ended while it still held %d message(s); "
+                "dead-lettered (%s): %s",
+                claim.pid,
                 len(revived),
                 PROCESS_ENDED_REASON,
                 _id_list(revived),
             )
         return True
+
+
+def _reasons(ended: Iterable[_Unrecorded]) -> str:
+    return ", ".join(sorted({u.reason for u in ended}))
+
+
+def _read(path: str, fd: Optional[int]) -> bytes:
+    own = _open_plain(path) if fd is None else fd
+    try:
+        os.lseek(own, 0, os.SEEK_SET)
+        chunks = []
+        while True:
+            chunk = os.read(own, 1 << 20)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+    finally:
+        if fd is None:
+            os.close(own)
+
+
+def _parse(raw: bytes) -> List[Dict[str, Any]]:
+    """The messages of a file this version wrote. ValueError for anything else."""
+    data = json.loads(raw.decode("utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("not an object")
+    version = data.get("version")
+    if type(version) is not int or version != _VERSION:
+        raise ValueError(f"version is not {_VERSION}")
+    messages = data.get("messages")
+    if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
+        raise ValueError("messages is not a list of objects")
+    return messages
 
 
 def _end_torn_line() -> None:

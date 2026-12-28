@@ -8,12 +8,13 @@ before every tick, before anything is read or acknowledged:
 1. ``EKHO_AUTOREPLY_DISABLE=1``: there is no loop at all (``connection.py``).
 2. The running gateway is this process (or this is the plugin-host process the
    gateway itself runs its plugins in): poll.
-3. The running gateway is another process, or another process holds the
-   gateway lock: do not poll.
+3. The running gateway is another process, or the gateway lock is held (or
+   Hermes cannot check it): do not poll.
 4. No gateway: poll only in an interactive terminal session, or in a backend
    Hermes itself identifies as ``serve``. Everything else leaves the messages
    on the relay and says so once.
-5. The gateway cannot be asked (unknown Hermes): poll, as before this module.
+5. The gateway cannot be asked, or the answer is not a pid (unknown Hermes):
+   poll, as before this module.
 
 Every tick and not once in ``register``: the gateway claims its pid file after
 it has loaded its plugins, and an interactive session can outlive the start of
@@ -94,7 +95,7 @@ def inbox_note(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
     elif decision.poll:
         return None
     elif decision.reason == "other-gateway":
-        why = "the running Hermes gateway does"
+        why = "it leaves that to the Hermes gateway"
     else:
         why = "no Hermes gateway is running and this is not an interactive session"
     return (
@@ -108,7 +109,11 @@ def inbox_note(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
 
 def _gateway_pid() -> Optional[int]:
     """Pid of the running gateway of this HERMES_HOME, or None. Raises when this
-    Hermes cannot answer. ``cleanup_stale=False``: never touch Hermes' files."""
+    Hermes cannot answer, or answers something that is not a pid.
+
+    ``cleanup_stale=False`` is what we ask for: leave Hermes' files alone. An older
+    Hermes still removes a lock file it may not open. To see whether the gateway
+    lock is held, Hermes takes it for a moment."""
     import gateway.status as status  # type: ignore
 
     get_running_pid = status.get_running_pid
@@ -120,7 +125,9 @@ def _gateway_pid() -> Optional[int]:
     pid = get_running_pid(cleanup_stale=False)
     if pid is None:
         return None
-    return int(pid)
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise ValueError(f"get_running_pid gave {str(pid)[:40]!r}, which is not a pid")
+    return pid
 
 
 def _gateway_lock_held() -> bool:
@@ -216,10 +223,10 @@ class PollOwner:
                 self._once(
                     "unnamed-gateway",
                     logging.WARNING,
-                    "[ekho-autoreply] NOT reading the inbox: another process holds the "
-                    "Hermes gateway lock of this profile, but Hermes does not name it as "
-                    "the running gateway. If no process answers Ekho messages, restart the "
-                    "gateway with `hermes gateway`",
+                    "[ekho-autoreply] NOT reading the inbox: the Hermes gateway lock of "
+                    "this profile is held or cannot be checked, and Hermes names no running "
+                    "gateway. This process leaves the inbox to the gateway. If no process "
+                    "answers Ekho messages, restart the gateway with `hermes gateway`",
                 )
             return Decision(False, "other-gateway")
         if pid is not None:
@@ -267,8 +274,8 @@ class PollOwner:
             self._once(
                 "other-gateway",
                 logging.INFO,
-                "[ekho-autoreply] not reading the inbox in this process: the Hermes "
-                "gateway (pid %d) does",
+                "[ekho-autoreply] not reading the inbox in this process: it leaves that "
+                "to the running Hermes gateway (pid %d)",
                 decision.gateway_pid,
             )
         elif decision.poll and previous is not None and not previous.poll:
@@ -345,6 +352,9 @@ class LoopGuard:
             self.journal.recover_orphans()
             return self._feed
         if not self._state.deferred_by_conversation:
+            # No tick will run, but what an earlier one could not record is still owed.
+            self.journal.settle_tick()
+            self.journal.recover_orphans(claimed_only=True)
             return None
         # Acked here, so only this process can still give them their turn.
         self._feed.draining = True
