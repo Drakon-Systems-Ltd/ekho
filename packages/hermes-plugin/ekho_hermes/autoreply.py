@@ -656,10 +656,12 @@ def stash_deferred(
         drops.append(
             DeferredDrop(conversation_id, overflowed, DEFERRED_OVERFLOW_REASON)
         )
-    stash = build_stash(merged, existing.get("first_deferred_at", now))
-    # Out and in again: a merged stash is the newest in the FIFO order.
-    state.deferred_by_conversation.pop(conversation_id, None)
-    state.deferred_by_conversation[conversation_id] = stash
+    state.deferred_by_conversation[conversation_id] = build_stash(
+        merged, existing.get("first_deferred_at", now)
+    )
+    # A merged stash is the newest in the FIFO order.
+    stashes = state.deferred_by_conversation
+    stashes[conversation_id] = stashes.pop(conversation_id)
     while len(state.deferred_by_conversation) > DEFERRED_CONVERSATION_CAP:
         victim = next(iter(state.deferred_by_conversation))
         victim_stash = state.deferred_by_conversation.pop(victim)
