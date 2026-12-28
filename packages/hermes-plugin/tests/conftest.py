@@ -5,6 +5,7 @@ Puts ``packages/hermes-plugin`` (for ``import ekho_hermes...``) and
 the SDK both resolve without an install step.
 """
 
+import os
 import sys
 from pathlib import Path
 
@@ -33,3 +34,21 @@ def _isolate_advisory_warning_throttle():
     reset_advisory_revocation_warning_state_for_tests()
     yield
     reset_advisory_revocation_warning_state_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def _pytest_owns_the_inbox(monkeypatch, tmp_path_factory):
+    """#248: a loop started inside pytest polls only if its process owns the
+    inbox. With a real Hermes importable and no gateway running it would not, so
+    say this process is the gateway. The state dir is a throwaway one: a polling
+    process recovers files that ended processes left there, and a test run must
+    not do that to the real one. The ownership rules themselves are tested in
+    child processes (test_issue248_poll_owner.py), which this does not reach."""
+    from ekho_hermes import deferred_journal, poll_owner
+
+    poll_owner.reset_for_tests()
+    monkeypatch.setattr(poll_owner, "_gateway_pid", os.getpid)
+    state = tmp_path_factory.mktemp("ekho-state")
+    monkeypatch.setattr(deferred_journal, "state_dir", lambda: str(state))
+    yield
+    poll_owner.reset_for_tests()

@@ -4,6 +4,9 @@ All notable changes to Ekho are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- **Hermes plugin: a deferred message is no longer lost when its process ends, and only one process reads the inbox (refs #248; the issue stays open).** While a Hermes gateway runs, only the gateway polls. **Changed behaviour:** without a gateway only an interactive session polls, or a `serve`/`dashboard` backend on a Hermes that reports that role; one-shot chats, cron workers and other hosts (TUI gateway, ACP, `mcp serve`) no longer do. They leave the messages unread on the relay and log one warning, so run the gateway if the agent should answer there. Acknowledged messages that have had no turn are also kept in an owner-only file, and when their process ends, by `os._exit` or SIGKILL too, the next polling process writes each to `dead-letter.jsonl` once and logs the ids. They are recorded, not delivered late. Details in `packages/hermes-plugin/README.md`.
+
 ### Documentation
 - **OpenClaw plugin README: the served-evidence floor is process-wide and ends only with the gateway process (refs #198; the issue stays open).** The reload hand-off section now says that evicting a whole served ledger raises a process-wide floor that can withhold older hand-offs until the gateway restarts. An unreadable record stays local to its agent and connection until its ledger is evicted. Documentation only: no runtime, test, schema or API change, and the tagged release notes are untouched.
 - **Sender-status wording for acks and recipient reports (refs #111; the issue stays open).** Documentation and contract tests only: `openapi.yaml` descriptions, an SDK doc comment and a section in `docs/agent-adapter.md`. No runtime, schema or API change.

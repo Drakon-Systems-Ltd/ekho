@@ -46,7 +46,9 @@ from ekho.identity import canonicalize
 from ekho.verify import VerificationResult
 
 from .attachments import download_inbox_attachments
+from .deferred_journal import NullJournal
 from .messages import iso_now
+from .poll_owner import LoopGuard
 from .verification import (
     make_snapshot_verifier,
     no_snapshot_verification,
@@ -502,6 +504,8 @@ class AutoReplyState:
     # conversation_id -> timestamps of peer progress-signal budget refreshes,
     # rolling-window capped so `complete` spam can't defeat the peer budget (#11).
     progress_refreshes_by_conversation: Dict[str, List[float]] = field(default_factory=dict)
+    # On-disk record of acked messages with no turn yet (#248); the loop sets it.
+    journal: Any = field(default_factory=NullJournal)
 
 
 def mark_nonce_seen(state: AutoReplyState, nonce: str) -> None:
@@ -1158,6 +1162,7 @@ def append_deferred_dead_letters(
     *,
     path: Optional[str] = None,
     log: Optional[logging.Logger] = None,
+    on_failure: Callable[[Sequence[Any]], None] = lambda messages: None,
 ) -> None:
     """Dead-letter a deferred stash that will never get its ordinary turn.
 
@@ -1174,6 +1179,7 @@ def append_deferred_dead_letters(
         (log or logger).warning(
             "[ekho-autoreply] deferred dead-letter write failed (%s): %s", reason, exc
         )
+        on_failure(messages)
 
 
 # --- Prompt + command construction -----------------------------------------
@@ -1717,6 +1723,7 @@ def _default_spawn(
     env: Dict[str, str],
     *,
     proc_holder: Optional[Dict[str, Any]] = None,
+    on_started: Optional[Callable[[], None]] = None,
 ) -> None:
     """Run the one-shot turn to completion, killing it past the timeout. stdout
     (the agent's final text) is discarded — the agent replies via ekho_send;
@@ -1734,6 +1741,8 @@ def _default_spawn(
     )
     if proc_holder is not None:
         proc_holder["proc"] = proc
+    if on_started is not None:
+        on_started()
     try:
         _out, err = proc.communicate(timeout=TURN_TIMEOUT_S)
         if proc.returncode in (-9, -15):
@@ -2189,6 +2198,7 @@ def process_inbox_once(
                     DEFERRED_RETRY_SPAWN_FAILED_REASON,
                     path=dead_letter_path,
                     log=log,
+                    on_failure=state.journal.keep,
                 )
                 spawned_retry = 0
             finally:
@@ -2273,6 +2283,7 @@ def process_inbox_once(
                 DEFERRED_SPAWN_FAILED_REASON,
                 path=dead_letter_path,
                 log=log,
+                on_failure=state.journal.keep,
             )
             return 0
         finally:
@@ -2393,6 +2404,7 @@ def process_inbox_once(
 
     # ACK BEFORE the turn — a slow/crashed turn can never cause a redelivery
     # that re-triggers us.
+    state.journal.hold(kept)
     acked = _ack()
 
     spawned = 0
@@ -2429,8 +2441,10 @@ def process_inbox_once(
                     len(drop.messages),
                 )
             append_deferred_dead_letters(
-                drop.messages, drop.reason, path=dead_letter_path, log=log
+                drop.messages, drop.reason, path=dead_letter_path, log=log,
+                on_failure=state.journal.keep,
             )
+    state.journal.hold(floored)
     # A conversation that gets a turn ABSORBS its stash: the held-back messages
     # are delivered BY this turn rather than cleared unread (#78).
     turn_messages, turn_verifications, covered_convs, cover_deferred = (
@@ -2447,6 +2461,7 @@ def process_inbox_once(
         base_hist = getattr(inbox, "conversation_history", None) or {}
         fresh_hist = {**base_hist, **tails}
         local_attachments = _predownload(turn_messages)
+        state.journal.covering(covered_convs)
         state.in_flight = True
         try:
             trigger_turn(
@@ -2486,6 +2501,8 @@ def process_inbox_once(
                 )
         finally:
             state.in_flight = False
+            # Before a deferred turn may start in this same tick.
+            state.journal.settle_tick()
             for conv in to_release:
                 try:
                     client.release_floor(conv)
@@ -2587,22 +2604,31 @@ def start_autoreply(
     # thread instantly instead of waiting out the turn timeout.
     proc_holder: Dict[str, Any] = {"proc": None}
 
-    if spawn is None:
-        def effective_spawn(cmd: List[str], env: Dict[str, str]) -> None:
-            _default_spawn(cmd, env, proc_holder=proc_holder)
-    else:
-        effective_spawn = spawn
+    guard = LoopGuard(client, state, log)
+
+    def effective_spawn(cmd: List[str], env: Dict[str, str]) -> None:
+        if spawn is None:
+            _default_spawn(
+                cmd, env, proc_holder=proc_holder, on_started=guard.turn_started
+            )
+        else:
+            guard.turn_started()
+            spawn(cmd, env)
 
     def _loop() -> None:
         while not stop_event.is_set():
             stop_event.wait(poll_interval_s)
             if stop_event.is_set():
                 break
+            # #248: only the process that owns the inbox may read (and ack) it.
+            tick_client = guard.before_tick()
+            if tick_client is None:
+                continue
             if ident_holder["unavailable"]:
                 _try_recover()
             try:
                 process_inbox_once(
-                    client,
+                    tick_client,
                     self_agent_id,
                     state,
                     spawn=effective_spawn,
@@ -2616,6 +2642,8 @@ def start_autoreply(
                 )
             except Exception as exc:  # noqa: BLE001 — a relay blip must not kill the loop
                 log.debug("[ekho-autoreply] tick failed: %s", exc)
+            guard.after_tick()
+        guard.close()
 
     thread = threading.Thread(target=_loop, name="ekho-autoreply", daemon=True)
     thread.start()
@@ -2627,7 +2655,7 @@ def start_autoreply(
     except (OSError, UnicodeError):
         _bundle_note = ""
     log.info(
-        "[ekho-autoreply] %s for inbound (poll %.0fs) as %s "
+        "[ekho-autoreply] %s for inbound (poll %.0fs, when this process owns the inbox) as %s "
         "(peer_delegation=%s, local_turn_limit=%s)%s",
         "WITHHELD, not listening" if ident_holder["unavailable"] else "listening",
         poll_interval_s,
