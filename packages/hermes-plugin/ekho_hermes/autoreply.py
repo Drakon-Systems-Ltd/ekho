@@ -46,7 +46,7 @@ from ekho.identity import canonicalize
 from ekho.verify import VerificationResult
 
 from .attachments import download_inbox_attachments
-from .deferred_journal import NullJournal
+from .deferred_journal import _HELD, _LOCKED, NullJournal, _try_lock
 from .messages import iso_now
 from .poll_owner import LoopGuard
 from .verification import (
@@ -1020,6 +1020,9 @@ def apply_peer_rate_gate(
 
 DEAD_LETTER_FILE = "dead-letter.jsonl"
 _DEAD_LETTER_MAX_BYTES = 5 * 1024 * 1024
+# How long a write waits for another process's write. It takes a moment there, so
+# only a process that was stopped in the middle of one gets near this.
+_DEAD_LETTER_LOCK_WAIT_S = 2.0
 
 
 def collect_verification_rejects(
@@ -1125,6 +1128,53 @@ def default_dead_letter_path() -> str:
     return os.path.join(DEFAULT_CONFIG_DIR, DEAD_LETTER_FILE)
 
 
+def _names(path: str, fd: int) -> bool:
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(path))
+    except FileNotFoundError:
+        return False
+
+
+def _rotate(path: str) -> bool:
+    try:
+        os.replace(path, path + ".1")
+        return True
+    except OSError:
+        return False
+
+
+def _open_dead_letters(target: str) -> int:
+    """The file to append to, locked until it is closed, after its rotation when it
+    is over the size cap. Without the lock two processes can both find the file too
+    big, and the second one then replaces the full ``.1`` with a nearly empty file."""
+    deadline = time.monotonic() + _DEAD_LETTER_LOCK_WAIT_S
+    # It holds message bodies: owner-only when created here. The mode of a file that
+    # exists is its owner's choice.
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    may_rotate = True
+    while True:
+        fd = os.open(target, flags, 0o600)
+        try:
+            lock = _try_lock(fd)
+            # Somebody writes to it, or has just rotated it away.
+            busy = lock == _HELD or (lock == _LOCKED and not _names(target, fd))
+            again = busy and time.monotonic() < deadline
+            full = may_rotate and not busy and os.fstat(fd).st_size > _DEAD_LETTER_MAX_BYTES
+            if not again and not full:
+                # Still busy after the wait: a record without the lock is better than none.
+                opened, fd = fd, -1
+                return opened
+            if full and sys.platform != "win32":
+                may_rotate = _rotate(target)  # if not, too big is better than none
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if again:
+            time.sleep(0.01)
+        elif sys.platform == "win32":  # it renames no file that is open
+            may_rotate = _rotate(target)
+
+
 def append_dead_letters(
     rejects: Sequence[tuple],
     path: Optional[str] = None,
@@ -1136,11 +1186,6 @@ def append_dead_letters(
         return
     target = path or default_dead_letter_path()
     os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
-    try:
-        if os.path.getsize(target) > _DEAD_LETTER_MAX_BYTES:
-            os.replace(target, target + ".1")
-    except OSError:
-        pass  # no existing file — nothing to rotate
     stamp = now_iso or iso_now()
     lines = []
     for m, v in rejects:
@@ -1159,12 +1204,9 @@ def append_dead_letters(
     # off leaves a line without its end, and it can do so at any moment before
     # this write. So looking first would not help. The price is an empty line.
     data = ("\n" + "\n".join(lines) + "\n").encode("utf-8")
-    # It holds message bodies: owner-only when created here. The mode of a file
-    # that exists is its owner's choice. One append in one write, so that records
-    # of two processes do not end up inside each other.
-    with open(
-        target, "ab", buffering=0, opener=lambda name, flags: os.open(name, flags, 0o600)
-    ) as fh:
+    # One append in one write, so that records of two processes do not end up inside
+    # each other where there are no locks either.
+    with open(_open_dead_letters(target), "ab", buffering=0) as fh:
         written = fh.write(data)
     if written != len(data):
         raise OSError(f"only {written} of {len(data)} bytes were written")

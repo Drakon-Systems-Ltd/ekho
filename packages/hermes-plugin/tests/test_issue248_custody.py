@@ -661,6 +661,116 @@ def test_a_write_cut_off_just_before_ours_does_not_take_our_record_with_it(
     assert json.loads(lines[-1])["message"]["message_id"] == "ours"
 
 
+def recorded(path):
+    """The ids in one file, in order; nothing if it is not there."""
+    if not path.exists():
+        return []
+    lines = [line for line in path.read_text().splitlines() if line]
+    return [json.loads(line)["message"]["message_id"] for line in lines]
+
+
+@pytest.fixture
+def small(scene, monkeypatch):
+    """A dead-letter file that is full after one record. ``write(id)`` appends."""
+    monkeypatch.setattr(autoreply, "_DEAD_LETTER_MAX_BYTES", 100)
+    monkeypatch.setattr(autoreply, "_DEAD_LETTER_LOCK_WAIT_S", 0.0, raising=False)
+    path = scene.dir / "dead-letter.jsonl"
+
+    def write(mid):
+        autoreply.append_deferred_dead_letters([message(mid)], "why", path=str(path))
+
+    return types.SimpleNamespace(path=path, old=scene.dir / "dead-letter.jsonl.1", write=write)
+
+
+def test_a_full_dead_letter_file_is_rotated_once(small):
+    for mid in ("a", "b", "c"):
+        small.write(mid)
+    assert (recorded(small.old), recorded(small.path)) == (["b"], ["c"])
+
+
+def test_two_processes_do_not_rotate_the_same_full_file(small, monkeypatch, needs_locks):
+    """The second one found it full too, and would move the new file over the old."""
+    small.write("a")
+    real_replace = os.replace
+    others = ["b"]
+
+    def replace(source, target):
+        if others and str(source) == str(small.path):
+            small.write(others.pop())  # the other process, just before our rename
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    small.write("c")
+    assert others == []
+    assert sorted(recorded(small.old) + recorded(small.path)) == ["a", "b", "c"]
+
+
+def test_a_file_that_is_being_written_is_not_rotated_away(small, monkeypatch, needs_locks):
+    """Two rotations between our open and our write: the record would go into a
+    file that has no name any more."""
+    real_open = open
+    others = ["b", "c"]
+
+    def opened(name, mode="r", *args, **kwargs):
+        fh = real_open(name, mode, *args, **kwargs)
+        if "a" in mode and others and not small.path.stat().st_size:
+            small.path.write_text("\n" * 200)
+            while others:
+                small.write(others.pop(0))
+        return fh
+
+    monkeypatch.setattr(autoreply, "open", opened, raising=False)
+    small.write("ours")
+    assert others == []
+    assert sorted(recorded(small.old) + recorded(small.path)) == ["b", "c", "ours"]
+
+
+def test_a_writer_that_waited_does_not_write_to_the_rotated_file(small, monkeypatch, needs_locks):
+    small.write("a")
+    monkeypatch.setattr(autoreply, "_DEAD_LETTER_LOCK_WAIT_S", LIMIT_S)
+    other = os.open(small.path, os.O_WRONLY)
+    assert deferred_journal._try_lock(other) == deferred_journal._LOCKED
+    waits = []
+
+    def sleep(seconds):
+        waits.append(seconds)
+        if len(waits) == 1:
+            os.replace(small.path, small.old)
+            os.close(other)
+
+    monkeypatch.setattr(autoreply, "time", types.SimpleNamespace(
+        monotonic=autoreply.time.monotonic, sleep=sleep
+    ))
+    small.write("b")
+    assert len(waits) == 1
+    assert (recorded(small.old), recorded(small.path)) == (["a"], ["b"])
+
+
+def test_a_writer_that_never_finishes_does_not_stop_the_others(small, needs_locks):
+    small.write("a")
+    other = os.open(small.path, os.O_WRONLY)
+    try:
+        assert deferred_journal._try_lock(other) == deferred_journal._LOCKED
+        small.write("b")
+    finally:
+        os.close(other)
+    assert (recorded(small.old), recorded(small.path)) == ([], ["a", "b"])
+
+
+@pytest.mark.parametrize("why", ["no locks", "cannot be renamed"])
+def test_a_record_is_written_without_locks_or_rotation_too(small, monkeypatch, why):
+    small.write("a")
+    if why == "no locks":
+        monkeypatch.setattr(deferred_journal, "fcntl", None)
+    else:
+        (small.old / "in the way").mkdir(parents=True)
+    small.write("b")
+    if why == "no locks":
+        assert (recorded(small.old), recorded(small.path)) == (["a"], ["b"])
+    else:
+        assert recorded(small.path) == ["a", "b"]
+
+
 def test_a_dead_letter_that_was_cut_off_is_not_taken_for_a_record(scene, monkeypatch):
     path = scene.dir / "dead-letter.jsonl"
     real_open = open
