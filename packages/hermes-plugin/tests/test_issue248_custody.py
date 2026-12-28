@@ -746,6 +746,25 @@ def test_a_writer_that_waited_does_not_write_to_the_rotated_file(small, monkeypa
     assert (recorded(small.old), recorded(small.path)) == (["a"], ["b"])
 
 
+def test_a_file_rotated_between_open_and_lock_is_not_written_to(
+    small, monkeypatch, needs_locks
+):
+    small.write("a")
+    monkeypatch.setattr(autoreply, "_DEAD_LETTER_LOCK_WAIT_S", LIMIT_S)
+    opened = []
+
+    def lock(fd):
+        opened.append(fd)
+        if len(opened) == 1:
+            os.replace(small.path, small.old)
+        return deferred_journal._try_lock(fd)
+
+    monkeypatch.setattr(autoreply, "_try_lock", lock, raising=False)
+    small.write("b")
+    assert len(opened) == 2
+    assert (recorded(small.old), recorded(small.path)) == (["a"], ["b"])
+
+
 def test_a_writer_that_never_finishes_does_not_stop_the_others(small, needs_locks):
     small.write("a")
     other = os.open(small.path, os.O_WRONLY)
