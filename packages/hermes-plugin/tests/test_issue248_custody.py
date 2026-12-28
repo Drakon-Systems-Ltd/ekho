@@ -642,6 +642,9 @@ def test_a_write_cut_off_just_before_ours_does_not_take_our_record_with_it(
         def __exit__(self, *exc):
             self.fh.close()
 
+        def fileno(self):
+            return self.fh.fileno()
+
         def write(self, data):
             cut.append(True)
             with real_open(path, "a") as other:
@@ -780,6 +783,110 @@ def test_a_writer_that_never_finishes_does_not_stop_the_others(small, needs_lock
     assert (recorded(small.old), recorded(small.path)) == ([], ["a", "b"])
 
 
+@pytest.mark.parametrize("rotations", [1, 2, 3])
+@pytest.mark.parametrize("stands_still", ["before the lock", "before the write"])
+def test_a_writer_that_stood_still_too_long_does_not_lose_its_record(
+    small, monkeypatch, needs_locks, stands_still, rotations
+):
+    """Its wait is over, so it writes to the file it has open. After two rotations by
+    others that file has no name any more."""
+    small.write("first")
+    real_open = open
+    others = [f"other{n}" for n in range(rotations)]
+    holder = []
+
+    def stand_still():
+        while holder:
+            os.close(holder.pop())
+        todo = others[:]
+        others.clear()  # one after the other: their writes come through here too
+        for mid in todo:
+            small.write(mid)
+
+    if stands_still == "before the lock":
+        def lock(fd):
+            stand_still()
+            return deferred_journal._try_lock(fd)
+
+        monkeypatch.setattr(autoreply, "_try_lock", lock)
+    else:
+        def opened(name, mode="r", *args, **kwargs):
+            fh = real_open(name, mode, *args, **kwargs)
+            stand_still()
+            return fh
+
+        holder.append(os.open(small.path, os.O_WRONLY))
+        assert deferred_journal._try_lock(holder[0]) == deferred_journal._LOCKED
+        monkeypatch.setattr(autoreply, "open", opened, raising=False)
+    small.write("ours")
+    assert others == [] and holder == []
+    last = f"other{rotations - 1}"
+    if rotations == 1:
+        assert (recorded(small.old), recorded(small.path)) == (["first", "ours"], [last])
+    else:
+        assert (recorded(small.old), recorded(small.path)) == ([last], ["ours"])
+
+
+@pytest.fixture
+def always_gone(scene, monkeypatch, needs_locks):
+    """The dead-letter file loses its name before each write. Lists the writes."""
+    path = scene.dir / "dead-letter.jsonl"
+    real_open = open
+    writes = []
+
+    def opened(name, mode="r", *args, **kwargs):
+        fh = real_open(name, mode, *args, **kwargs)
+        if "a" in mode:
+            path.unlink()
+            writes.append(name)
+        return fh
+
+    with monkeypatch.context() as patch:
+        patch.setattr(autoreply, "open", opened, raising=False)
+        yield writes
+
+
+def test_a_held_back_message_is_kept_when_its_record_was_not_saved(scene, caplog, always_gone):
+    scene.hold_back("m1")
+
+    def no_start(cmd, env):
+        raise OSError("no such program")
+
+    scene.tick(spawn=no_start)
+    # Three writes at the turn and three at the end of the tick, each with its line.
+    assert len(always_gone) == 6
+    said = warnings(caplog, "the record was NOT saved")
+    assert len(said) == 2 and "will retry; ids m1" in said[1]
+    assert scene.on_disk() == ["m1"] and scene.dead() == []
+
+
+def test_the_log_says_when_the_record_of_a_refused_message_was_not_saved(
+    scene, caplog, always_gone
+):
+    scene.relay.batch = [message("m1")]
+    autoreply.process_inbox_once(
+        scene.relay, "me", scene.state, log=scene.log, now=NOW, require_signed="require",
+        spawn=lambda cmd, env: pytest.fail("a turn for a refused message"),
+    )
+    assert len(always_gone) == 3
+    assert len(warnings(caplog, "the record was NOT saved")) == 1
+
+
+def test_a_file_system_that_counts_no_links_gets_one_record(small, monkeypatch, caplog):
+    real_fstat = os.fstat
+
+    def no_links(fd):
+        fields = list(real_fstat(fd))
+        fields[stat.ST_NLINK] = 0
+        return os.stat_result(fields)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fstat", no_links)
+        small.write("a")
+    assert recorded(small.path) == ["a"]
+    assert warnings(caplog, "write failed") == []
+
+
 @pytest.mark.parametrize("why", ["no locks", "cannot be renamed"])
 def test_a_record_is_written_without_locks_or_rotation_too(small, monkeypatch, why):
     small.write("a")
@@ -808,6 +915,9 @@ def test_a_dead_letter_that_was_cut_off_is_not_taken_for_a_record(scene, monkeyp
 
         def __exit__(self, *exc):
             self.fh.close()
+
+        def fileno(self):
+            return self.fh.fileno()
 
         def write(self, data):
             return self.fh.write(data[: cuts.pop()] if cuts else data)

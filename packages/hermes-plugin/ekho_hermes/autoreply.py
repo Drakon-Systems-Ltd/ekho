@@ -1023,6 +1023,7 @@ _DEAD_LETTER_MAX_BYTES = 5 * 1024 * 1024
 # How long a write waits for another process's write. It takes a moment there, so
 # only a process that was stopped in the middle of one gets near this.
 _DEAD_LETTER_LOCK_WAIT_S = 2.0
+_DEAD_LETTER_WRITES = 3
 
 
 def collect_verification_rejects(
@@ -1135,6 +1136,12 @@ def _names(path: str, fd: int) -> bool:
         return False
 
 
+def _is_gone(path: str, fd: int) -> bool:
+    """The open file has no name any more, so what was written to it is lost. Some file
+    systems may report no links for every file: then the name decides."""
+    return os.fstat(fd).st_nlink == 0 and not _names(path, fd)
+
+
 def _rotate(path: str) -> bool:
     try:
         os.replace(path, path + ".1")
@@ -1206,10 +1213,19 @@ def append_dead_letters(
     data = ("\n" + "\n".join(lines) + "\n").encode("utf-8")
     # One append in one write, so that records of two processes do not end up inside
     # each other where there are no locks either.
-    with open(_open_dead_letters(target), "ab", buffering=0) as fh:
-        written = fh.write(data)
-    if written != len(data):
-        raise OSError(f"only {written} of {len(data)} bytes were written")
+    for _ in range(_DEAD_LETTER_WRITES):
+        with open(_open_dead_letters(target), "ab", buffering=0) as fh:
+            written = fh.write(data)
+            if written != len(data):
+                raise OSError(f"only {written} of {len(data)} bytes were written")
+            # If this process stood still without the lock, others may have rotated
+            # twice since the open. Only a look after the write can tell.
+            if not _is_gone(target, fh.fileno()):
+                return
+    raise OSError(
+        "the record was NOT saved: the file was rotated away during each of "
+        f"{_DEAD_LETTER_WRITES} writes"
+    )
 
 
 def append_deferred_dead_letters(
