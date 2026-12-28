@@ -10,6 +10,7 @@ Each child ends by itself after ``CHILD_LIFE_S`` and is killed by its own pid in
 the teardown.
 """
 
+import contextlib
 import json
 import os
 import signal
@@ -54,7 +55,8 @@ def _child_main(cfg):
     def event(kind, **fields):
         line = json.dumps({"ev": kind, "pid": os.getpid(), "who": name, **fields}) + "\n"
         fd = os.open(root / "events", os.O_WRONLY | os.O_APPEND | os.O_CREAT)
-        os.write(fd, line.encode())
+        # On a line of its own also after one that a SIGKILL cut short.
+        os.write(fd, ("\n" + line).encode())
         os.close(fd)
 
     def wait_for(path):
@@ -137,7 +139,10 @@ def _child_main(cfg):
         def ack_messages(self, acks):
             # What a kill at this very moment would leave behind.
             state = Path.home() / ".hermes" / "ekho-state"
-            on_disk = "".join(p.read_text() for p in state.glob("deferred-*.json"))
+            on_disk = ""
+            for path in state.glob("deferred-*.json"):
+                with contextlib.suppress(FileNotFoundError):  # another process's, now recovered
+                    on_disk += path.read_text()
             event("ack-asked", recorded=[
                 a["message_id"] for a in acks if f"body-of-{a['message_id']}." in on_disk
             ])
@@ -307,7 +312,11 @@ class Box:
             lines = (self.root / "events").read_text().splitlines()
         except FileNotFoundError:
             return []
-        found = [json.loads(line) for line in lines]
+        found = []
+        for line in lines:
+            # A reader can see half of a line that is being written.
+            with contextlib.suppress(ValueError):
+                found.append(json.loads(line))
         return [e for e in found if e["ev"] == kind and who in (None, e["who"])]
 
     def wait(self, condition, what):
@@ -359,7 +368,8 @@ class Box:
 
     def dead_letters(self):
         try:
-            lines = (self.state / "dead-letter.jsonl").read_text().splitlines()
+            # Without the last piece: it is empty, or a line that is being written.
+            lines = (self.state / "dead-letter.jsonl").read_text().split("\n")[:-1]
         except FileNotFoundError:
             return []
         return [json.loads(line) for line in lines]
