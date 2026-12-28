@@ -287,6 +287,7 @@ class DeferredJournal(NullJournal):
         self._next_recovery: Optional[float] = None
         self._claims: Dict[str, _Claim] = {}  # by path
         self._ignored: Set[str] = set()  # names that are not plain files, said once
+        self._stuck_said: Set[str] = set()  # names that could not be recovered, said once
         self._failures_said: Set[FrozenSet[str]] = set()  # until a write works again
 
     # -- what is owed a turn or a record
@@ -457,7 +458,6 @@ class DeferredJournal(NullJournal):
         from .autoreply import append_dead_letters
 
         try:
-            _end_torn_line()
             append_dead_letters(
                 [
                     (u.message, SimpleNamespace(reason=u.reason, kind="deferred", key_id=None))
@@ -519,6 +519,9 @@ class DeferredJournal(NullJournal):
                     path,
                 )
             except Exception as exc:  # noqa: BLE001 — one bad file must not hide the rest
+                if name in self._stuck_said:  # looked at again every minute
+                    continue
+                self._stuck_said.add(name)
                 self._log.warning(
                     "[ekho-autoreply] could not recover %s (will retry): %s", name, exc
                 )
@@ -645,21 +648,6 @@ def _parse(raw: bytes) -> List[Dict[str, Any]]:
     if not isinstance(messages, list) or not all(isinstance(m, dict) for m in messages):
         raise ValueError("messages is not a list of objects")
     return messages
-
-
-def _end_torn_line() -> None:
-    """A write that failed half-way leaves a line without its end; the next
-    record must not be glued to it."""
-    from .autoreply import default_dead_letter_path
-
-    try:
-        with open(default_dead_letter_path(), "rb+") as fh:
-            if fh.seek(0, os.SEEK_END) > 0:
-                fh.seek(-1, os.SEEK_END)
-                if fh.read(1) != b"\n":
-                    fh.write(b"\n")
-    except FileNotFoundError:
-        pass
 
 
 def _unlink(path: str) -> None:

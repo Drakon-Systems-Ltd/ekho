@@ -81,16 +81,21 @@ def reset_for_tests() -> None:
         _last_decision = None
 
 
-def inbox_note(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
-    """Why ``ekho_inbox`` is empty in a process that does not poll, else None.
+def inbox_note(
+    env: Optional[Mapping[str, str]] = None, *, has_messages: bool = False
+) -> Optional[str]:
+    """What ``ekho_inbox`` must say in a process that does not poll, else None.
 
-    ``ekho_inbox`` reads the loop's in-memory cache, so without a loop an empty
-    list means "not read here", not "no messages"."""
+    ``ekho_inbox`` reads the loop's in-memory cache. Without a loop an empty list
+    means "not read here", not "no messages"; and a process that has left the
+    inbox to a gateway still has what it read before."""
     env = os.environ if env is None else env
     decision = _last_decision
     if env.get("EKHO_AUTOREPLY_DISABLE") == "1":
         why = "auto-reply is disabled in it"
     elif decision is None:
+        if has_messages:
+            return None
         return "This process has not read the Ekho inbox yet, so this list says nothing about it."
     elif decision.poll:
         return None
@@ -98,10 +103,11 @@ def inbox_note(env: Optional[Mapping[str, str]] = None) -> Optional[str]:
         why = "it leaves that to the Hermes gateway"
     else:
         why = "no Hermes gateway is running and this is not an interactive session"
-    return (
-        f"This process does not read the Ekho inbox ({why}). An empty list here "
-        "does not mean there are no messages."
-    )
+    if has_messages:
+        rest = "This list is what it read earlier; newer messages are not in it."
+    else:
+        rest = "An empty list here does not mean there are no messages."
+    return f"This process does not read the Ekho inbox ({why}). {rest}"
 
 
 # --- Questions about this process ------------------------------------------
@@ -126,7 +132,8 @@ def _gateway_pid() -> Optional[int]:
     if pid is None:
         return None
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-        raise ValueError(f"get_running_pid gave {str(pid)[:40]!r}, which is not a pid")
+        # Its text is not ours to log: it could be anything.
+        raise ValueError(f"get_running_pid gave a {type(pid).__name__} that is not a pid")
     return pid
 
 

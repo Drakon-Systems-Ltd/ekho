@@ -217,6 +217,8 @@ def _child_main(cfg):
         if thread.name != "ekho-autoreply":
             return real_join(thread, timeout)
         event("stop-runs")  # stop() has raised its flag and waits for the loop
+        # stop() itself gives up after 5 s and leaves the rest to recovery. This is
+        # about what the loop records when it is allowed to end, on a busy machine too.
         return real_join(thread, LIMIT_S)
 
     threading.Thread.join = join
@@ -874,3 +876,32 @@ def test_ekho_inbox_says_why_it_is_empty_where_nothing_polls(monkeypatch):
     monkeypatch.setattr(poll_owner, "_gateway_pid", os.getpid)
     owner.check()
     assert inbox() is None
+
+
+def test_ekho_inbox_says_that_its_list_is_old_after_a_gateway_took_over(monkeypatch):
+    from ekho import InboxMessage, InboxResponse
+    from ekho_hermes import autoreply, plugin, poll_owner
+
+    monkeypatch.setenv("EKHO_RELAY_URL", "http://relay.invalid")
+    monkeypatch.setattr(plugin, "ensure_connected", lambda config: types.SimpleNamespace(client=None))
+    autoreply.reset_cache()
+    owner = poll_owner.PollOwner(env={})
+    owner.check()  # conftest: this process is the gateway
+    message = InboxMessage.from_dict({
+        "message_id": "m1", "conversation_id": "c1", "correlation_id": "x",
+        "sender_agent_id": "peer", "sender_kind": "agent", "message_type": "direct",
+        "priority": "normal", "body": {"text": "hello"}, "metadata": {},
+        "created_at": "2026-12-28T07:00:00.000Z", "deadline_at": "2027-12-28T07:00:00.000Z",
+    })
+    autoreply.record_batch(
+        InboxResponse(messages=[message], controls=[], operator_trusted=True), 0
+    )
+    try:
+        result = json.loads(plugin._handle_ekho_inbox({}))
+        assert result["count"] == 1 and "note" not in result
+        monkeypatch.setattr(poll_owner, "_gateway_pid", os.getppid)
+        owner.check()
+        result = json.loads(plugin._handle_ekho_inbox({}))
+        assert result["count"] == 1 and "newer messages are not in it" in result["note"]
+    finally:
+        autoreply.reset_cache()

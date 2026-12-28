@@ -96,7 +96,7 @@ directory, so forwarding one means copying it into the outbox first.
 
 ### State files
 
-These files live in `~/.hermes/ekho-state/`, owner-only (`0600`, directory `0700`):
+These files live in `~/.hermes/ekho-state/`. The plugin creates them owner-only (`0600`, directory `0700`):
 
 - `credentials.json` — the agent id and relay secret from enrollment.
 - `deferred-<pid>-<start>-<id>.json` (`0600`, usually absent) — acknowledged messages that are held back, for example because a teammate holds the conversation floor, or that are about to get a turn, bodies included. See [Messages held back when a process ends](#messages-held-back-when-a-process-ends).
@@ -110,10 +110,12 @@ These files live in `~/.hermes/ekho-state/`, owner-only (`0600`, directory `0700
 A message that is held back, or about to get a turn, is on disk before it is
 acknowledged. It leaves the `deferred-…json` file when its turn's process has
 started or when it is recorded in `dead-letter.jsonl`. If the process ends
-first, by `os._exit` or SIGKILL too, the next process that reads the inbox writes
-the messages in the file to `dead-letter.jsonl` (reason `deferred_process_ended`)
-and logs their ids. They get a record there, not a late turn. What the record
-does and does not say:
+first, by `os._exit` or SIGKILL too, the next process that reads the inbox
+normally writes the messages in the file to `dead-letter.jsonl` (reason
+`deferred_process_ended`) and logs their ids. They get a record there, not a late
+turn. When the plugin is stopped, its loop records its own messages; if the process
+ends before the loop could (the stop waits five seconds), the next reader does.
+What the record does and does not say:
 
 - **Normally one record per message.** An interruption at the wrong moment, right
   after the record was written or before the relay has the acknowledgement, can
@@ -122,8 +124,15 @@ does and does not say:
   moment its turn starts, or the file could not be updated, a message that had
   its turn can be in it. If the process ends before the relay has the
   acknowledgement, the message is recorded and the relay also delivers it again.
-- **A turn that was started and then ended early leaves no record**, for example
-  when the plugin is stopped or a service manager stops the whole service.
+- **A turn that was started and then ended early normally leaves no record**, for
+  example when the plugin is stopped or a service manager stops the whole service.
+- **A second turn is possible if an acknowledgement does not reach the relay** and
+  another process has become the reader when the relay delivers the message again.
+  Only the process that had the first turn knows about it.
+- **Where file locks do not work**, a file from another container or from before a
+  reboot is not recovered: nothing else shows that its owner has ended. If its owner
+  could not lock it but another container can, it can be recorded while its
+  messages are still held back.
 - **Not covered:** a teammate message withheld by the rate limit or the turn limit
   is acknowledged without a turn and without a record. The turn limit raises a
   notice for the operator.
@@ -163,8 +172,9 @@ take one and end before the reply turn. The plugin asks before every poll:
 - **No gateway is running:** an interactive Hermes terminal session reads the
   inbox, and so does a `hermes serve` / `hermes dashboard` backend on a Hermes
   whose plugin context reports the process role `serve`. If a gateway starts
-  later, that process stops reading, first finishing the messages it already
-  holds. Two such sessions open at the same time without a gateway both read, so
+  later, that process stops reading at its next poll, first finishing the messages
+  it already holds; a poll that is under way when the gateway starts still
+  completes. Two such sessions open at the same time without a gateway both read, so
   a message can wake a turn in each, as before.
 - **Everything else without a gateway does not read it:** one-shot chats
   (`-q`, `-z`), cron workers, kanban workers, a TUI gateway without that lock, ACP,
@@ -191,8 +201,13 @@ take one and end before the reply turn. The plugin asks before every poll:
   with one warning.
 
 `ekho_send`, `ekho_open_room`, `ekho_inbox` and the heartbeat work in every
-process. `ekho_inbox` shows what its own process has read, so in one that does
-not read the inbox it returns an empty list with a `note` that says so.
+process. `ekho_inbox` shows what its own process has read. In one that does not
+read the inbox a `note` says so: the list is empty, or, after a gateway took over,
+it holds what was read before.
+
+To see whether a gateway is running, Hermes' own check takes the gateway lock for a
+few microseconds as a rule, at each poll. A gateway that asks for the lock in exactly that
+moment ends with "lock is already held"; start it again.
 
 ### Turn timeout and the conversation floor
 

@@ -355,7 +355,9 @@ def test_where_locks_do_not_work_only_a_file_of_our_own_pid_space_is_taken(
     assert not ours.exists() and theirs.exists()
 
 
-def test_a_file_that_cannot_be_opened_keeps_its_name_and_is_taken_later(scene, monkeypatch):
+def test_a_file_that_cannot_be_opened_keeps_its_name_and_is_taken_later(
+    scene, monkeypatch, caplog
+):
     path = orphan(scene)
     real_open = os.open
 
@@ -366,8 +368,10 @@ def test_a_file_that_cannot_be_opened_keeps_its_name_and_is_taken_later(scene, m
 
     with monkeypatch.context() as patch:
         patch.setattr(os, "open", refuse)
-        scene.look()
+        for _ in range(3):
+            scene.look()
     assert scene.files() == [path], "a claimed name would wait for this process to end"
+    assert len(warnings(caplog, "could not recover")) == 1, "once, not every minute"
     scene.look()
     assert scene.dead() == [("m1", "deferred_process_ended")]
 
@@ -466,7 +470,7 @@ def test_the_pid_in_the_log_comes_from_the_name(scene, caplog):
 # --- What Hermes answers -----------------------------------------------------------
 
 
-@pytest.mark.parametrize("answer", [False, True, 0, -1, "12", 1.5], ids=repr)
+@pytest.mark.parametrize("answer", [False, True, 0, -1, "12", 1.5, "private text"], ids=repr)
 def test_an_answer_that_is_not_a_pid_counts_as_no_answer(monkeypatch, caplog, answer):
     status = types.ModuleType("gateway.status")
     status.get_running_pid = lambda *, cleanup_stale: answer
@@ -479,8 +483,9 @@ def test_an_answer_that_is_not_a_pid_counts_as_no_answer(monkeypatch, caplog, an
     caplog.set_level(logging.INFO, logger=log.name)
     owner = poll_owner.PollOwner(log, env={})
     assert [owner.check() for _ in range(3)] == [poll_owner.Decision(True, "unknown-hermes")] * 3
-    assert len(warnings(caplog, "polling the inbox in this process as before")) == 1
-    assert len(caplog.records) == 1
+    said = warnings(caplog, "polling the inbox in this process as before")
+    assert len(said) == 1 and len(caplog.records) == 1
+    assert f"a {type(answer).__name__} that is not a pid" in said[0] and "private" not in said[0]
 
 
 # --- Writes that fail ------------------------------------------------------------------
@@ -516,6 +521,21 @@ def test_a_new_dead_letter_file_is_owner_only_and_an_old_one_keeps_its_mode(scen
     finally:
         os.umask(before)
     assert len(scene.dead()) == 2
+
+
+def test_no_way_to_a_dead_letter_joins_a_torn_line(scene):
+    path = scene.dir / "dead-letter.jsonl"
+    path.write_text('{"rejected_at": "2026')
+    scene.hold_back("m1")
+
+    def no_start(cmd, env):
+        raise OSError("no such program")
+
+    scene.tick(spawn=no_start)
+    torn, *rest = path.read_text().splitlines()
+    assert torn == '{"rejected_at": "2026'
+    assert [json.loads(line)["message"]["message_id"] for line in rest] == ["m1"]
+    assert scene.stashed() == [] and scene.files() == []
 
 
 def test_a_record_that_cannot_be_written_names_what_is_not_on_disk(scene, monkeypatch, caplog):

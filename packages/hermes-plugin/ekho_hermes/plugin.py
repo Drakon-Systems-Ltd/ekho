@@ -381,8 +381,8 @@ def _handle_ekho_inbox(args: dict, **_kw) -> str:
         peer_turns_used=cached.get("peer_turns_used"),
         conversation_budgets=cached.get("conversation_budgets"),
     )
-    # #248: only one process reads the inbox; elsewhere this list is empty.
-    note = None if messages else inbox_note()
+    # #248: only one process reads the inbox; elsewhere this list is empty or old.
+    note = inbox_note(has_messages=bool(messages))
     if note:
         result["note"] = note
     return _tool_result(result)

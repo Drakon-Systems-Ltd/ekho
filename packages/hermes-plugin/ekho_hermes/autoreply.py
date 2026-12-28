@@ -1125,6 +1125,19 @@ def default_dead_letter_path() -> str:
     return os.path.join(DEFAULT_CONFIG_DIR, DEAD_LETTER_FILE)
 
 
+def _end_torn_line(path: str) -> None:
+    """A write that failed half-way leaves a line without its end; the next
+    record must not be glued to it. Best effort: the append itself says what fails."""
+    try:
+        with open(path, "rb+") as fh:
+            if fh.seek(0, os.SEEK_END) > 0:
+                fh.seek(-1, os.SEEK_END)
+                if fh.read(1) != b"\n":
+                    fh.write(b"\n")
+    except OSError:
+        pass
+
+
 def append_dead_letters(
     rejects: Sequence[tuple],
     path: Optional[str] = None,
@@ -1155,6 +1168,7 @@ def append_dead_letters(
                 }
             )
         )
+    _end_torn_line(target)
     # It holds message bodies: owner-only when created here. The mode of a file
     # that exists is its owner's choice.
     with open(
