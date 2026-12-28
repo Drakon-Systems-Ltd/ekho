@@ -1125,17 +1125,21 @@ def default_dead_letter_path() -> str:
     return os.path.join(DEFAULT_CONFIG_DIR, DEAD_LETTER_FILE)
 
 
-def _end_torn_line(path: str) -> None:
+def _may_end_in_a_torn_line(path: str) -> bool:
     """A write that failed half-way leaves a line without its end; the next
-    record must not be glued to it. Best effort: the append itself says what fails."""
+    record must not be glued to it. Only looks: another process may be in the
+    middle of its own record, so nothing is ever written at a place found here.
+    True also when the file cannot be read: an empty line does no harm."""
     try:
-        with open(path, "rb+") as fh:
-            if fh.seek(0, os.SEEK_END) > 0:
-                fh.seek(-1, os.SEEK_END)
-                if fh.read(1) != b"\n":
-                    fh.write(b"\n")
+        with open(path, "rb") as fh:
+            if fh.seek(0, os.SEEK_END) == 0:
+                return False
+            fh.seek(-1, os.SEEK_END)
+            return fh.read(1) != b"\n"
+    except FileNotFoundError:
+        return False
     except OSError:
-        pass
+        return True
 
 
 def append_dead_letters(
@@ -1148,7 +1152,7 @@ def append_dead_letters(
     if not rejects:
         return
     target = path or default_dead_letter_path()
-    os.makedirs(os.path.dirname(target), exist_ok=True)
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
     try:
         if os.path.getsize(target) > _DEAD_LETTER_MAX_BYTES:
             os.replace(target, target + ".1")
@@ -1168,13 +1172,18 @@ def append_dead_letters(
                 }
             )
         )
-    _end_torn_line(target)
+    data = ("\n".join(lines) + "\n").encode("utf-8")
+    if _may_end_in_a_torn_line(target):
+        data = b"\n" + data
     # It holds message bodies: owner-only when created here. The mode of a file
-    # that exists is its owner's choice.
+    # that exists is its owner's choice. One append in one write, so that records
+    # of two processes do not end up inside each other.
     with open(
-        target, "a", encoding="utf-8", opener=lambda name, flags: os.open(name, flags, 0o600)
+        target, "ab", buffering=0, opener=lambda name, flags: os.open(name, flags, 0o600)
     ) as fh:
-        fh.write("\n".join(lines) + "\n")
+        written = fh.write(data)
+    if written != len(data):
+        raise OSError(f"only {written} of {len(data)} bytes were written")
 
 
 def append_deferred_dead_letters(

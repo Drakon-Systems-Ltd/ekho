@@ -57,6 +57,10 @@ _HOW_TO_RECEIVE = (
 )
 
 
+class _NotAPid(Exception):
+    """Our own text about an answer of Hermes, so it can go into the log."""
+
+
 class Decision(NamedTuple):
     poll: bool
     reason: str
@@ -133,7 +137,7 @@ def _gateway_pid() -> Optional[int]:
         return None
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         # Its text is not ours to log: it could be anything.
-        raise ValueError(f"get_running_pid gave a {type(pid).__name__} that is not a pid")
+        raise _NotAPid(f"get_running_pid gave a {type(pid).__name__} that is not a pid")
     return pid
 
 
@@ -216,17 +220,20 @@ class PollOwner:
                 "unknown",
                 logging.WARNING,
                 "[ekho-autoreply] cannot ask this Hermes whether a gateway is running "
-                "(%s: %s); polling the inbox in this process as before",
-                type(exc).__name__,
-                exc,
+                "(%s); polling the inbox in this process as before",
+                # Any other text is not ours to log: it can hold paths.
+                exc if isinstance(exc, _NotAPid) else type(exc).__name__,
             )
             return Decision(True, "unknown-hermes")
         self._unnamed_ticks = self._unnamed_ticks + 1 if unnamed else 0
         if unnamed:
-            self._unowned_ticks = 0
             # Said from the second tick on: another process making this same probe
-            # holds the lock for a moment, and that is not a gateway.
-            if self._unnamed_ticks > 1:
+            # holds the lock for a moment, and that is not a gateway. Answers that
+            # keep changing must not keep this process silent for longer than an
+            # unowned one, so these ticks count there too.
+            self._unowned_ticks += 1
+            if self._unnamed_ticks > 1 or self._unowned_ticks >= UNOWNED_TICKS_BEFORE_WARNING:
+                self._unowned_ticks = 0
                 self._once(
                     "unnamed-gateway",
                     logging.WARNING,

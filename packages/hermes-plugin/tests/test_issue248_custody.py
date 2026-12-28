@@ -488,6 +488,42 @@ def test_an_answer_that_is_not_a_pid_counts_as_no_answer(monkeypatch, caplog, an
     assert f"a {type(answer).__name__} that is not a pid" in said[0] and "private" not in said[0]
 
 
+def test_the_text_of_an_error_in_hermes_is_not_logged(monkeypatch, caplog):
+    def broken():
+        raise OSError(errno.EIO, "I/O error", "/private/gateway.lock")
+
+    monkeypatch.setattr(poll_owner, "_gateway_pid", broken)
+    log = logging.getLogger("issue248-custody")
+    caplog.set_level(logging.INFO, logger=log.name)
+    assert poll_owner.PollOwner(log, env={}).check() == poll_owner.Decision(True, "unknown-hermes")
+    (said,) = warnings(caplog, "polling the inbox in this process as before")
+    assert "(OSError)" in said and "private" not in said
+
+
+@pytest.mark.parametrize("first_held", [False, True])
+def test_changing_answers_about_the_lock_do_not_keep_a_process_silent(
+    monkeypatch, caplog, first_held
+):
+    held = [first_held]
+
+    def lock_held():
+        held.append(not held[-1])
+        return held[-2]
+
+    monkeypatch.setattr(poll_owner, "_gateway_pid", lambda: None)
+    monkeypatch.setattr(poll_owner, "_gateway_lock_held", lock_held)
+    log = logging.getLogger("issue248-custody")
+    caplog.set_level(logging.INFO, logger=log.name)
+    owner = poll_owner.PollOwner(log, env={})
+    grace = poll_owner.UNOWNED_TICKS_BEFORE_WARNING
+    assert not any(owner.check().poll for _ in range(grace - 1))
+    assert warnings(caplog, "NOT reading the inbox") == []
+    assert not owner.check().poll
+    assert len(warnings(caplog, "NOT reading the inbox")) == 1
+    assert not any(owner.check().poll for _ in range(10 * grace))
+    assert len(warnings(caplog, "NOT reading the inbox")) <= 2, "each reason once"
+
+
 # --- Writes that fail ------------------------------------------------------------------
 
 
@@ -536,6 +572,118 @@ def test_no_way_to_a_dead_letter_joins_a_torn_line(scene):
     assert torn == '{"rejected_at": "2026'
     assert [json.loads(line)["message"]["message_id"] for line in rest] == ["m1"]
     assert scene.stashed() == [] and scene.files() == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+def test_a_dead_letter_file_that_cannot_be_read_gets_a_line_of_its_own_too(scene, monkeypatch):
+    """Append-only for its owner: nobody can see whether it ends in a torn line.
+    ``open`` is refused by hand, because root may read any file."""
+    path = scene.dir / "dead-letter.jsonl"
+    path.write_text('{"rejected_at": "2026')
+    real_open = open
+
+    def no_reading(name, mode="r", *args, **kwargs):
+        if str(name) == str(path) and "a" not in mode:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_open(name, mode, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(autoreply, "open", no_reading, raising=False)
+        autoreply.append_deferred_dead_letters([message("m1")], "why", path=str(path))
+    assert json.loads(path.read_text().splitlines()[-1])["message"]["message_id"] == "m1"
+
+
+def test_a_dead_letter_never_changes_a_record_that_is_still_being_written(scene, monkeypatch):
+    """Another process is half-way through its record when this one looks at the
+    end of the file, and finishes it before this one writes."""
+    path = scene.dir / "dead-letter.jsonl"
+    record = json.dumps({"message": {"message_id": "theirs"}, "reason": "r"}) + "\n"
+    path.write_text(record[:20])
+    real_open = open
+    other = []
+
+    class Looking:
+        """The file as opened for the look; the other write goes on after it."""
+
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.fh.close()
+
+        def __getattr__(self, name):
+            return getattr(self.fh, name)
+
+        def read(self, *args):
+            seen = self.fh.read(*args)
+            if not other:
+                other.append(True)
+                with real_open(path, "a") as fh:
+                    fh.write(record[20:])
+            return seen
+
+    def opened(name, mode="r", *args, **kwargs):
+        fh = real_open(name, mode, *args, **kwargs)
+        return fh if "a" in mode else Looking(fh)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(autoreply, "open", opened, raising=False)
+        autoreply.append_deferred_dead_letters([message("ours")], "why", path=str(path))
+    assert other == [True]
+    lines = [json.loads(line) for line in path.read_text().splitlines() if line]
+    assert [r["message"]["message_id"] for r in lines] == ["theirs", "ours"]
+
+
+def test_a_dead_letter_that_was_cut_off_is_not_taken_for_a_record(scene, monkeypatch):
+    path = scene.dir / "dead-letter.jsonl"
+    real_open = open
+    cuts = [30, 30]  # at the turn, and at the end of the tick
+
+    class Full:
+        def __init__(self, fh):
+            self.fh = fh
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.fh.close()
+
+        def write(self, data):
+            return self.fh.write(data[: cuts.pop()] if cuts else data)
+
+    def opened(name, mode="r", *args, **kwargs):
+        fh = real_open(name, mode, *args, **kwargs)
+        return Full(fh) if "a" in mode else fh
+
+    scene.hold_back("m1")
+
+    def no_start(cmd, env):
+        raise OSError("no such program")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(autoreply, "open", opened, raising=False)
+        scene.tick(spawn=no_start)
+        assert cuts == [] and scene.on_disk() == ["m1"], "the cut record does not count"
+        scene.guard.after_tick()
+    *torn, whole = path.read_text().splitlines()
+    assert [len(line) for line in torn] == [30, 29]
+    assert json.loads(whole)["message"]["message_id"] == "m1"
+    assert scene.files() == []
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX modes")
+def test_a_state_directory_made_for_a_dead_letter_is_owner_only(scene):
+    path = scene.dir / "again" / "dead-letter.jsonl"
+    before = os.umask(0o022)
+    try:
+        autoreply.append_deferred_dead_letters([message("m1")], "why", path=str(path))
+    finally:
+        os.umask(before)
+    assert stat.S_IMODE(path.parent.stat().st_mode) == 0o700
 
 
 def test_a_record_that_cannot_be_written_names_what_is_not_on_disk(scene, monkeypatch, caplog):
