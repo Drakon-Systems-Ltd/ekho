@@ -100,10 +100,10 @@ These files live in `~/.hermes/ekho-state/`. The plugin creates them owner-only 
 
 - `credentials.json` — the agent id and relay secret from enrollment.
 - `deferred-<pid>-<start>-<id>.json` (`0600`, usually absent) — acknowledged messages that are held back, for example because a teammate holds the conversation floor, or that are about to get a turn, bodies included. See [Messages held back when a process ends](#messages-held-back-when-a-process-ends).
-- `dead-letter.jsonl` — messages that were rejected, that were dropped from a full queue, whose turn could not be started, or that a process still held when it ended; bodies included, one per line with the reason. After a write that was cut off there can be a broken or an empty line; skip those when you read it. The plugin creates it `0600` and leaves the mode of an existing file alone.
+- `dead-letter.jsonl` — messages that were rejected, that were dropped from a full queue, whose turn could not be started, or that a process still held when it ended; bodies included, one per line with the reason. Every write starts with a line break, so empty lines are normal, and a write that was cut off leaves a broken line; skip both when you read it. The plugin creates it `0600` and leaves the mode of an existing file alone.
 - `identity.json` — the agent's private Ed25519 seed plus the operator keys it pins, the trust-on-first-use latch and the revocation tombstones. This is the agent's identity on the fleet and its trust root; back it up with the credentials.
 
-`identity.json` is never silently replaced. Every write goes to a sibling temp file, is fsynced and renamed over the real file, so a concurrent reader (the gateway and a spawned reply turn share the directory) sees either the previous or the new complete file, never a torn one. If the file is present but cannot be read as an identity (not JSON, no or malformed seed, unreadable bytes), the plugin keeps it, writes a byte-exact copy beside it as `identity.json.unusable-<timestamp>` (one copy per distinct content, however often the file is retried), logs at error level and **withholds auto-reply** until you restore the file from a backup: the agent stays connected and heartbeating, `ekho_send` still works (unsigned, so peers that require signatures will refuse it), but the inbox is not polled and no inbound message, from the operator or a teammate, wakes a turn, whatever `EKHO_REQUIRE_SIGNED` or the console's operator-trusted toggle says. The loop retries the file every poll interval and resumes on its own once it reads a valid identity; no restart is needed. While withheld it repeats its error line at most once every five minutes. If the file is absent but the agent is already enrolled (a `credentials.json` exists, or `EKHO_AGENT_ID` + `EKHO_AGENT_SECRET` are set), the plugin likewise refuses to mint a new key and withholds auto-reply the same way: restore the file, or set `EKHO_ALLOW_NEW_IDENTITY=1` for one restart only after the operator explicitly chooses first provisioning for an agent confirmed never to have had an identity, or deliberately authorizes a re-key. Remove the setting immediately afterwards. A first enrollment, with nothing enrolled yet, creates the file as before. Withholding starts when loading the file fails, at start-up and on each retry; a loop that is already running keeps the identity it loaded.
+`identity.json` is never silently replaced. Every write goes to a sibling temp file, is fsynced and renamed over the real file, so a concurrent reader (the gateway and a spawned reply turn share the directory) sees either the previous or the new complete file, never a torn one. If the file is present but cannot be read as an identity (not JSON, no or malformed seed, unreadable bytes), the plugin keeps it, writes a byte-exact copy beside it as `identity.json.unusable-<timestamp>` (one copy per distinct content, however often the file is retried), logs at error level and **withholds auto-reply** until you restore the file from a backup: the agent stays connected and heartbeating, `ekho_send` still works (unsigned, so peers that require signatures will refuse it), but the inbox is not polled and no inbound message, from the operator or a teammate, wakes a turn, whatever `EKHO_REQUIRE_SIGNED` or the console's operator-trusted toggle says. In the process that reads the inbox (see [Which process reads the inbox](#which-process-reads-the-inbox)) the loop retries the file every poll interval and resumes on its own once it reads a valid identity; no restart is needed. A process that does not read the inbox does not retry. While withheld it repeats its error line at most once every five minutes. If the file is absent but the agent is already enrolled (a `credentials.json` exists, or `EKHO_AGENT_ID` + `EKHO_AGENT_SECRET` are set), the plugin likewise refuses to mint a new key and withholds auto-reply the same way: restore the file, or set `EKHO_ALLOW_NEW_IDENTITY=1` for one restart only after the operator explicitly chooses first provisioning for an agent confirmed never to have had an identity, or deliberately authorizes a re-key. Remove the setting immediately afterwards. A first enrollment, with nothing enrolled yet, creates the file as before. Withholding starts when loading the file fails, at start-up and on each retry; a loop that is already running keeps the identity it loaded.
 
 ### Messages held back when a process ends
 
@@ -118,18 +118,19 @@ ends before the loop could (the stop waits five seconds), the next reader does.
 What the record does and does not say:
 
 - **Normally one record per message.** An interruption at the wrong moment, right
-  after the record was written or before the relay has the acknowledgement, can
-  leave a second one.
+  after the record was written or before the relay has the acknowledgement, or a
+  write of several records that was cut off, can leave a second one.
 - **A record does not prove that there was no turn.** If the process ends in the
   moment its turn starts, or the file could not be updated, a message that had
   its turn can be in it. If the process ends before the relay has the
-  acknowledgement, the message is recorded and the relay also delivers it again.
+  acknowledgement, the message is recorded and the relay can also deliver it again.
 - **A turn that was started and then ended early normally leaves no record**, for
   example when the plugin is stopped or a service manager stops the whole service.
 - **A second turn is possible if the relay delivers a message again before it has
-  recorded the acknowledgement**, because that was lost or came late, and another
-  process has become the reader by then. Only the process that had the first turn
-  knows about it, and it remembers at most 500 messages.
+  recorded the acknowledgement**, because that was lost or came late. Only the
+  process that had the first turn knows about it, and it remembers at most 500
+  messages. So the message can get a second turn if another process has become the
+  reader by then, or if the same process no longer remembers it.
 - **Where file locks do not work**, a file from another container or from before a
   reboot is not recovered: nothing else shows that its owner has ended. If its owner
   could not lock it but another container can, it can be recorded while its
@@ -204,8 +205,8 @@ take one and end before the reply turn. The plugin asks before every poll:
 `ekho_send`, `ekho_open_room`, `ekho_inbox` and the heartbeat work in every
 process. `ekho_inbox` shows what its own process has read. In a process that does
 not read the inbox for one of the reasons above a `note` says so: the list is empty,
-or, after a gateway took over, it holds what was read before. There is no such note
-while auto-reply is withheld because `identity.json` cannot be used; the log has an
+or, after a gateway took over, it holds what was read before. The note does not say
+when auto-reply is withheld because `identity.json` cannot be used; the log has an
 error for that.
 
 To see whether a gateway is running, Hermes' own check takes the gateway lock for a

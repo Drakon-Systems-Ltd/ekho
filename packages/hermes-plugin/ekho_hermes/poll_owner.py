@@ -226,13 +226,19 @@ class PollOwner:
             )
             return Decision(True, "unknown-hermes")
         self._unnamed_ticks = self._unnamed_ticks + 1 if unnamed else 0
+        short_lived = self._short_lived()
         if unnamed:
             # Said from the second tick on: another process making this same probe
-            # holds the lock for a moment, and that is not a gateway. Answers that
-            # keep changing must not keep this process silent for longer than an
-            # unowned one, so these ticks count there too.
+            # holds the lock for a moment, and that is not a gateway. A short-lived
+            # process may have no second tick. Answers that keep changing must not
+            # keep this process silent for longer than an unowned one, so these
+            # ticks count there too.
             self._unowned_ticks += 1
-            if self._unnamed_ticks > 1 or self._unowned_ticks >= UNOWNED_TICKS_BEFORE_WARNING:
+            if (
+                short_lived
+                or self._unnamed_ticks > 1
+                or self._unowned_ticks >= UNOWNED_TICKS_BEFORE_WARNING
+            ):
                 self._unowned_ticks = 0
                 self._once(
                     "unnamed-gateway",
@@ -259,7 +265,6 @@ class PollOwner:
                     pid,
                 )
             return Decision(False, "other-gateway", pid)
-        short_lived = self._short_lived()
         if short_lived is None:
             if self._interactive():
                 return Decision(True, "interactive")
@@ -282,6 +287,8 @@ class PollOwner:
         ``inbox_note``."""
         global _last_decision
         decision = self.decide()
+        if decision.poll:
+            self._unowned_ticks = 0  # it reads, so it has not been silent
         with _state_lock:
             previous, _last_decision = _last_decision, decision
         if decision.reason == "other-gateway" and decision.gateway_pid is not None:

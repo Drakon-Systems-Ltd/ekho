@@ -374,7 +374,7 @@ class Box:
             lines = (self.state / "dead-letter.jsonl").read_text().split("\n")[:-1]
         except FileNotFoundError:
             return []
-        return [json.loads(line) for line in lines]
+        return [json.loads(line) for line in lines if line]
 
     def dead_ids(self):
         return sorted(r["message"]["message_id"] for r in self.dead_letters())

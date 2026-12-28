@@ -1084,7 +1084,7 @@ def test_tick_dead_letters_a_signed_but_invalid_message(tmp_path, caplog):
         )
     # The reject is loud: reason in the log, full message in the dead-letter file.
     assert any("verification FAILED" in r.message and "body-mismatch" in r.getMessage() for r in caplog.records)
-    records = [json.loads(line) for line in dl.read_text().splitlines()]
+    records = [json.loads(line) for line in dl.read_text().splitlines() if line]
     assert len(records) == 1
     assert records[0]["reason"] == "body-mismatch"
     assert records[0]["kind"] == "operator"

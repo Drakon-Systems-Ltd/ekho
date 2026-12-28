@@ -1125,23 +1125,6 @@ def default_dead_letter_path() -> str:
     return os.path.join(DEFAULT_CONFIG_DIR, DEAD_LETTER_FILE)
 
 
-def _may_end_in_a_torn_line(path: str) -> bool:
-    """A write that failed half-way leaves a line without its end; the next
-    record must not be glued to it. Only looks: another process may be in the
-    middle of its own record, so nothing is ever written at a place found here.
-    True also when the file cannot be read: an empty line does no harm."""
-    try:
-        with open(path, "rb") as fh:
-            if fh.seek(0, os.SEEK_END) == 0:
-                return False
-            fh.seek(-1, os.SEEK_END)
-            return fh.read(1) != b"\n"
-    except FileNotFoundError:
-        return False
-    except OSError:
-        return True
-
-
 def append_dead_letters(
     rejects: Sequence[tuple],
     path: Optional[str] = None,
@@ -1172,9 +1155,10 @@ def append_dead_letters(
                 }
             )
         )
-    data = ("\n".join(lines) + "\n").encode("utf-8")
-    if _may_end_in_a_torn_line(target):
-        data = b"\n" + data
+    # A line break in front too, always: a write of another process that was cut
+    # off leaves a line without its end, and it can do so at any moment before
+    # this write. So looking first would not help. The price is an empty line.
+    data = ("\n" + "\n".join(lines) + "\n").encode("utf-8")
     # It holds message bodies: owner-only when created here. The mode of a file
     # that exists is its owner's choice. One append in one write, so that records
     # of two processes do not end up inside each other.
@@ -2599,7 +2583,8 @@ def start_autoreply(
     ``identity_unavailable`` (the refusal's reason text) starts the loop
     WITHHELD: an enrolled agent's identity file is missing or unusable, so no
     tick runs, nothing is read or acked and no inbound message wakes a turn,
-    whatever the relay attests. Each poll interval the loop calls
+    whatever the relay attests. Each poll interval in which this process owns
+    the inbox (``poll_owner``) the loop calls
     ``reload_identity`` (the never-mint loader); the first call that returns an
     identity resumes normal ticks with it. Nothing else resumes it. The
     withheld state is logged at error level on start and then once per
@@ -2624,7 +2609,7 @@ def start_autoreply(
         log.error(
             "[ekho-autoreply] auto-reply WITHHELD: identity unavailable, so no "
             "inbound message wakes a turn until the identity file is restored "
-            "(retrying every %.0fs): %s",
+            "(retrying every %.0fs when this process owns the inbox): %s",
             poll_interval_s,
             ident_holder["unavailable"],
         )

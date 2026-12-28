@@ -115,7 +115,8 @@ class Scene:
             lines = (self.dir / "dead-letter.jsonl").read_text().splitlines()
         except FileNotFoundError:
             return []
-        return [(r["message"]["message_id"], r["reason"]) for r in map(json.loads, lines)]
+        records = [json.loads(line) for line in lines if line]
+        return [(r["message"]["message_id"], r["reason"]) for r in records]
 
     def look(self, journal=None):
         self.clock += deferred_journal.RECOVERY_INTERVAL_S + 1
@@ -524,6 +525,32 @@ def test_changing_answers_about_the_lock_do_not_keep_a_process_silent(
     assert len(warnings(caplog, "NOT reading the inbox")) <= 2, "each reason once"
 
 
+@pytest.mark.parametrize("held", [True, False])
+@pytest.mark.parametrize("name", ["_HERMES_CRON_WORKER_BOOT", "HERMES_SINGLE_QUERY_SESSION"])
+def test_a_short_lived_process_warns_at_its_first_check(monkeypatch, caplog, name, held):
+    """It may have no second one, whatever the answer about the lock was."""
+    monkeypatch.setattr(poll_owner, "_gateway_pid", lambda: None)
+    monkeypatch.setattr(poll_owner, "_gateway_lock_held", lambda: held)
+    log = logging.getLogger("issue248-custody")
+    assert not poll_owner.PollOwner(log, env={name: "1"}).check().poll
+    assert len(warnings(caplog, "NOT reading the inbox")) == 1
+
+
+def test_a_reader_whose_lock_check_collides_now_and_then_does_not_warn(monkeypatch, caplog):
+    held = []
+    monkeypatch.setattr(poll_owner, "_gateway_pid", lambda: None)
+    monkeypatch.setattr(poll_owner, "_gateway_lock_held", lambda: held[-1])
+    monkeypatch.setattr(poll_owner, "_terminal_app_running", lambda: True)
+    log = logging.getLogger("issue248-custody")
+    owner = poll_owner.PollOwner(log, env={"HERMES_INTERACTIVE": "1"})
+    polled = []
+    for n in range(10 * poll_owner.UNOWNED_TICKS_BEFORE_WARNING):
+        held.append(n % 3 == 2)
+        polled.append(owner.check().poll)
+    assert polled == [not h for h in held]
+    assert warnings(caplog, "NOT reading the inbox") == []
+
+
 # --- Writes that fail ------------------------------------------------------------------
 
 
@@ -559,7 +586,7 @@ def test_a_new_dead_letter_file_is_owner_only_and_an_old_one_keeps_its_mode(scen
     assert len(scene.dead()) == 2
 
 
-def test_no_way_to_a_dead_letter_joins_a_torn_line(scene):
+def test_the_record_of_a_failed_retry_does_not_join_a_torn_line(scene):
     path = scene.dir / "dead-letter.jsonl"
     path.write_text('{"rejected_at": "2026')
     scene.hold_back("m1")
@@ -593,18 +620,19 @@ def test_a_dead_letter_file_that_cannot_be_read_gets_a_line_of_its_own_too(scene
     assert json.loads(path.read_text().splitlines()[-1])["message"]["message_id"] == "m1"
 
 
-def test_a_dead_letter_never_changes_a_record_that_is_still_being_written(scene, monkeypatch):
-    """Another process is half-way through its record when this one looks at the
-    end of the file, and finishes it before this one writes."""
+@pytest.mark.parametrize("before", [None, "theirs"])
+def test_a_write_cut_off_just_before_ours_does_not_take_our_record_with_it(
+    scene, monkeypatch, before
+):
+    """Whatever this process could have seen at the end of the file, another one
+    can still leave a torn line there before this one writes."""
     path = scene.dir / "dead-letter.jsonl"
-    record = json.dumps({"message": {"message_id": "theirs"}, "reason": "r"}) + "\n"
-    path.write_text(record[:20])
+    if before:
+        autoreply.append_deferred_dead_letters([message(before)], "why", path=str(path))
     real_open = open
-    other = []
+    cut = []
 
-    class Looking:
-        """The file as opened for the look; the other write goes on after it."""
-
+    class LastMoment:
         def __init__(self, fh):
             self.fh = fh
 
@@ -614,27 +642,23 @@ def test_a_dead_letter_never_changes_a_record_that_is_still_being_written(scene,
         def __exit__(self, *exc):
             self.fh.close()
 
-        def __getattr__(self, name):
-            return getattr(self.fh, name)
-
-        def read(self, *args):
-            seen = self.fh.read(*args)
-            if not other:
-                other.append(True)
-                with real_open(path, "a") as fh:
-                    fh.write(record[20:])
-            return seen
+        def write(self, data):
+            cut.append(True)
+            with real_open(path, "a") as other:
+                other.write('{"rejected_at": "2026')
+            return self.fh.write(data)
 
     def opened(name, mode="r", *args, **kwargs):
         fh = real_open(name, mode, *args, **kwargs)
-        return fh if "a" in mode else Looking(fh)
+        return LastMoment(fh) if "a" in mode else fh
 
     with monkeypatch.context() as patch:
         patch.setattr(autoreply, "open", opened, raising=False)
         autoreply.append_deferred_dead_letters([message("ours")], "why", path=str(path))
-    assert other == [True]
-    lines = [json.loads(line) for line in path.read_text().splitlines() if line]
-    assert [r["message"]["message_id"] for r in lines] == ["theirs", "ours"]
+    assert cut == [True]
+    lines = [line for line in path.read_text().splitlines() if line]
+    assert lines[-2:-1] == ['{"rejected_at": "2026'], "the torn line ends before our record"
+    assert json.loads(lines[-1])["message"]["message_id"] == "ours"
 
 
 def test_a_dead_letter_that_was_cut_off_is_not_taken_for_a_record(scene, monkeypatch):
@@ -669,8 +693,8 @@ def test_a_dead_letter_that_was_cut_off_is_not_taken_for_a_record(scene, monkeyp
         scene.tick(spawn=no_start)
         assert cuts == [] and scene.on_disk() == ["m1"], "the cut record does not count"
         scene.guard.after_tick()
-    *torn, whole = path.read_text().splitlines()
-    assert [len(line) for line in torn] == [30, 29]
+    *torn, whole = [line for line in path.read_text().splitlines() if line]
+    assert [len(line) for line in torn] == [29, 29]
     assert json.loads(whole)["message"]["message_id"] == "m1"
     assert scene.files() == []
 
