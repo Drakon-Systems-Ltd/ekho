@@ -1138,8 +1138,15 @@ def _names(path: str, fd: int) -> bool:
 
 def _is_gone(path: str, fd: int) -> bool:
     """The open file has no name any more, so what was written to it is lost. Some file
-    systems may report no links for every file: then the name decides."""
-    return os.fstat(fd).st_nlink == 0 and not _names(path, fd)
+    systems may report no links for every file: then its two names decide."""
+    return os.fstat(fd).st_nlink == 0 and not (_names(path, fd) or _names(path + ".1", fd))
+
+
+def _is_full(path: str) -> bool:
+    try:
+        return os.path.getsize(path) > _DEAD_LETTER_MAX_BYTES
+    except OSError:
+        return False
 
 
 def _rotate(path: str) -> bool:
@@ -1160,7 +1167,17 @@ def _open_dead_letters(target: str) -> int:
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
     may_rotate = True
     while True:
-        fd = os.open(target, flags, 0o600)
+        try:
+            fd = os.open(target, flags, 0o600)
+        except PermissionError:
+            if not may_rotate:
+                raise
+            # Read-only, so it cannot be locked for the rotation either. A full one can
+            # still make room for a new file.
+            may_rotate = False
+            if _is_full(target):
+                _rotate(target)
+            continue
         try:
             lock = _try_lock(fd)
             # Somebody writes to it, or has just rotated it away.

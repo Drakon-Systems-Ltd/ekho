@@ -872,19 +872,49 @@ def test_the_log_says_when_the_record_of_a_refused_message_was_not_saved(
     assert len(warnings(caplog, "the record was NOT saved")) == 1
 
 
-def test_a_file_system_that_counts_no_links_gets_one_record(small, monkeypatch, caplog):
+@pytest.mark.parametrize("rotated", [False, True])
+def test_a_file_system_that_counts_no_links_gets_one_record(small, monkeypatch, caplog, rotated):
     real_fstat = os.fstat
+    real_open = open
 
     def no_links(fd):
         fields = list(real_fstat(fd))
         fields[stat.ST_NLINK] = 0
         return os.stat_result(fields)
 
+    def opened(name, mode="r", *args, **kwargs):
+        fh = real_open(name, mode, *args, **kwargs)
+        if rotated:  # by another process, between our open and our write
+            os.replace(small.path, small.old)
+        return fh
+
     with monkeypatch.context() as patch:
         patch.setattr(os, "fstat", no_links)
+        patch.setattr(autoreply, "open", opened, raising=False)
         small.write("a")
-    assert recorded(small.path) == ["a"]
+    assert recorded(small.old if rotated else small.path) == ["a"]
+    assert small.path.exists() != rotated
     assert warnings(caplog, "write failed") == []
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0,
+    reason="needs a user that a read-only file stops",
+)
+@pytest.mark.parametrize("full", [True, False])
+def test_a_read_only_file_is_moved_only_when_it_is_full(small, monkeypatch, caplog, full):
+    small.write("a")
+    small.path.chmod(0o400)
+    if not full:
+        monkeypatch.setattr(autoreply, "_DEAD_LETTER_MAX_BYTES", 5000)
+    small.write("b")
+    if full:
+        assert (recorded(small.old), recorded(small.path)) == (["a"], ["b"])
+        assert stat.S_IMODE(small.path.stat().st_mode) == 0o600
+        assert warnings(caplog, "write failed") == []
+    else:
+        assert recorded(small.path) == ["a"] and not small.old.exists()
+        assert len(warnings(caplog, "write failed")) == 1
 
 
 @pytest.mark.parametrize("why", ["no locks", "cannot be renamed"])
