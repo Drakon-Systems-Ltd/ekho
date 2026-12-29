@@ -1166,24 +1166,35 @@ def _open_dead_letters(target: str) -> int:
     # exists is its owner's choice.
     flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
     may_rotate = True
+    looked = False
     while True:
+        refused = None
         try:
             fd = os.open(target, flags, 0o600)
-        except PermissionError:
-            if not may_rotate:
+        except PermissionError as exc:
+            # Made read-only by its owner. A full one can still make room for a new
+            # file, and reading is enough to lock it for that.
+            if not may_rotate or (looked and not _is_full(target)):
                 raise
-            # Read-only, so it cannot be locked for the rotation either. A full one can
-            # still make room for a new file.
-            may_rotate = False
-            if _is_full(target):
-                _rotate(target)
-            continue
+            looked, refused = True, exc
+            try:
+                fd = os.open(target, os.O_RDONLY)
+            except FileNotFoundError:
+                continue  # rotated just now, or the directory is read-only
+            except PermissionError:
+                may_rotate = False
+                if _is_full(target):
+                    _rotate(target)
+                continue
         try:
             lock = _try_lock(fd)
             # Somebody writes to it, or has just rotated it away.
             busy = lock == _HELD or (lock == _LOCKED and not _names(target, fd))
             again = busy and time.monotonic() < deadline
             full = may_rotate and not busy and os.fstat(fd).st_size > _DEAD_LETTER_MAX_BYTES
+            if refused and not again and not full:
+                may_rotate = False  # one more try to open it, then the error is raised
+                continue
             if not again and not full:
                 # Still busy after the wait: a record without the lock is better than none.
                 opened, fd = fd, -1

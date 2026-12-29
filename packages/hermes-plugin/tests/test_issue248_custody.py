@@ -728,10 +728,14 @@ def test_a_file_that_is_being_written_is_not_rotated_away(small, monkeypatch, ne
     assert sorted(recorded(small.old) + recorded(small.path)) == ["b", "c", "ours"]
 
 
-def test_a_writer_that_waited_does_not_write_to_the_rotated_file(small, monkeypatch, needs_locks):
+@pytest.mark.parametrize("mode", [0o600, 0o400], ids=oct)
+def test_a_writer_that_waited_does_not_write_to_the_rotated_file(
+    small, monkeypatch, needs_locks, mode
+):
     small.write("a")
+    small.path.chmod(mode)
     monkeypatch.setattr(autoreply, "_DEAD_LETTER_LOCK_WAIT_S", LIMIT_S)
-    other = os.open(small.path, os.O_WRONLY)
+    other = os.open(small.path, os.O_RDONLY)
     assert deferred_journal._try_lock(other) == deferred_journal._LOCKED
     waits = []
 
@@ -897,17 +901,38 @@ def test_a_file_system_that_counts_no_links_gets_one_record(small, monkeypatch, 
     assert warnings(caplog, "write failed") == []
 
 
-@pytest.mark.skipif(
+stopped_by_read_only = pytest.mark.skipif(
     sys.platform == "win32" or getattr(os, "geteuid", lambda: 0)() == 0,
     reason="needs a user that a read-only file stops",
 )
+
+
+@pytest.fixture
+def renames(small, monkeypatch):
+    """Every try to rename the dead-letter file: the new names."""
+    real_replace = os.replace
+    tried = []
+
+    def replace(source, target):
+        if str(source) == str(small.path):
+            tried.append(str(target))
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    return tried
+
+
+@stopped_by_read_only
 @pytest.mark.parametrize("full", [True, False])
-def test_a_read_only_file_is_moved_only_when_it_is_full(small, monkeypatch, caplog, full):
+def test_a_read_only_file_is_moved_only_when_it_is_full(
+    small, renames, monkeypatch, caplog, full
+):
     small.write("a")
     small.path.chmod(0o400)
     if not full:
         monkeypatch.setattr(autoreply, "_DEAD_LETTER_MAX_BYTES", 5000)
     small.write("b")
+    assert renames == ([str(small.old)] if full else [])
     if full:
         assert (recorded(small.old), recorded(small.path)) == (["a"], ["b"])
         assert stat.S_IMODE(small.path.stat().st_mode) == 0o600
@@ -915,6 +940,79 @@ def test_a_read_only_file_is_moved_only_when_it_is_full(small, monkeypatch, capl
     else:
         assert recorded(small.path) == ["a"] and not small.old.exists()
         assert len(warnings(caplog, "write failed")) == 1
+
+
+@stopped_by_read_only
+@pytest.mark.parametrize("others", [["b"], ["b", "d"]], ids=len)
+def test_processes_that_find_the_same_full_read_only_file_lose_nothing(
+    small, monkeypatch, needs_locks, others
+):
+    """Each one has found it full and stands just before its rename when the next one
+    comes. A late rename would move a new file over the old one."""
+    small.write("a")
+    small.path.chmod(0o400)
+    everybody = sorted(["a", *others, "c"])
+    waiting = list(others)
+    real_replace = os.replace
+    failed = []
+
+    def write(mid):
+        autoreply.append_deferred_dead_letters(
+            [message(mid)], "why", path=str(small.path),
+            on_failure=lambda messages, reason: failed.append(mid),
+        )
+
+    def replace(source, target):
+        while waiting and str(source) == str(small.path):
+            write(waiting.pop())
+        real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", replace)
+    write("c")
+    assert waiting == []
+    # A record is in one of the two files, or its write was reported as failed.
+    assert sorted(recorded(small.old) + recorded(small.path) + failed) == everybody
+    assert "c" not in failed
+
+
+@stopped_by_read_only
+@pytest.mark.parametrize("why", ["the lock is held", "the rename fails"])
+def test_a_full_read_only_file_that_cannot_be_moved_fails_the_write(
+    scene, small, renames, monkeypatch, caplog, needs_locks, why
+):
+    """Nothing is written to it, and a held-back message is kept and tried again."""
+    monkeypatch.setattr(autoreply, "_DEAD_LETTER_LOCK_WAIT_S", 0.05)
+    small.write("a")
+    small.path.chmod(0o400)
+    before = small.path.read_bytes()
+    blocker = small.old / "in the way"
+    if why == "the lock is held":
+        other = os.open(small.path, os.O_RDONLY)
+        assert deferred_journal._try_lock(other) == deferred_journal._LOCKED
+    else:
+        blocker.mkdir(parents=True)
+    with pytest.raises(PermissionError):
+        autoreply.append_dead_letters(
+            [(message("m0"), types.SimpleNamespace(reason="why"))], path=str(small.path)
+        )
+    scene.hold_back("m1")
+
+    def no_start(cmd, env):
+        raise OSError("no such program")
+
+    scene.tick(spawn=no_start)
+    assert "will retry; ids m1" in warnings(caplog, "write failed")[-1]
+    assert scene.on_disk() == ["m1"] and small.path.read_bytes() == before
+    assert bool(renames) == (why == "the rename fails")
+
+    if why == "the lock is held":
+        os.close(other)
+    else:
+        blocker.rmdir()
+        small.old.rmdir()
+    scene.guard.after_tick()
+    assert (recorded(small.old), recorded(small.path)) == (["a"], ["m1"])
+    assert scene.files() == []
 
 
 @pytest.mark.parametrize("why", ["no locks", "cannot be renamed"])
