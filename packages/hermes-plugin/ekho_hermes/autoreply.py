@@ -1254,8 +1254,8 @@ def _attachments_note(msg: Any, local_for_msg: Optional[Sequence[Any]]) -> str:
     return f"\n    Attachments ({len(metas)}): {'; '.join(parts)}{suffix}"
 
 
-_PLAIN_CONVERSATION_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
-# Shown instead of a reply line when the thread's id is not in a plain form.
+_PLAIN_CONVERSATION_ID = re.compile(r"(?!ekho-thread-)[A-Za-z0-9._:-]{1,200}")
+# Shown instead of a reply line when the id is neither plain nor given a reference.
 NON_PLAIN_ID_REPLY_LINE = (
     "this thread's id is not in a plain form, so no reply can be sent from "
     "this turn (do not call ekho_send for it)"
@@ -1267,6 +1267,67 @@ def is_plain_conversation_id(value: Any) -> bool:
     digits and ``. _ : -``, 1 to 200 characters. Every id the relay and plugins
     make today fits."""
     return isinstance(value, str) and _PLAIN_CONVERSATION_ID.fullmatch(value) is not None
+
+
+# A thread reference is a random stand-in for an id that is not plain, so nothing
+# a sender chose reaches an instruction. ekho_send turns it back into the id.
+# An id that itself starts with the prefix is not plain and gets a reference too.
+THREAD_REF_PREFIX = "ekho-thread-"
+THREAD_REFS_ENV = "EKHO_AUTOREPLY_THREAD_REFS"
+THREAD_REF_STORE_CAP = 256
+THREAD_REFS_PER_TURN = 128  # below the store cap: a turn never evicts its own
+THREAD_REFS_ENV_MAX_BYTES = 96 * 1024  # Linux refuses one env string of 128 KiB
+THREAD_REF_MAX_BYTES = 2048  # per id, so one huge id cannot use up the turn's share
+THREAD_REF_NOTE = " (that id is a stand-in this plugin made for the thread's own id; copy it exactly)"
+
+# The loop thread writes while a tool call (another thread) may read.
+_thread_ref_lock = threading.Lock()
+_thread_ref_store: "OrderedDict[str, str]" = OrderedDict()  # ref -> id, oldest first
+
+
+def thread_refs(ids: Sequence[Any]) -> Dict[str, str]:
+    """``{id: ref}`` for one turn's ids that are not plain. The same ids give the
+    same refs again, so the prompt and the child's env agree. Empty ids and ids
+    over the per-turn bounds get none."""
+    refs: Dict[str, str] = {}
+    size = 2  # the braces of the env's JSON object
+    with _thread_ref_lock:
+        known = {conv: ref for ref, conv in _thread_ref_store.items()}
+        for conv in ids:
+            if not isinstance(conv, str) or not conv or conv in refs or is_plain_conversation_id(conv):
+                continue
+            ref = known.get(conv) or THREAD_REF_PREFIX + secrets.token_hex(8)
+            entry = len(json.dumps({ref: conv}))  # its braces cover the ", "
+            if entry > THREAD_REF_MAX_BYTES or len(refs) >= THREAD_REFS_PER_TURN or size + entry > THREAD_REFS_ENV_MAX_BYTES:
+                continue
+            size += entry
+            refs[conv] = ref
+            _thread_ref_store[ref] = conv
+            _thread_ref_store.move_to_end(ref)
+            while len(_thread_ref_store) > THREAD_REF_STORE_CAP:
+                _thread_ref_store.popitem(last=False)
+    return refs
+
+
+def resolve_thread_ref(value: Any) -> Any:
+    """The real id behind a reference; any other value is returned untouched. An
+    unknown or mistyped one raises: sent as is, it would open a new thread.
+    ekho_send runs either in the process that made the reference (store) or in
+    the spawned turn (env)."""
+    ref = value.strip() if isinstance(value, str) else ""
+    if not ref.startswith(THREAD_REF_PREFIX):
+        return value
+    with _thread_ref_lock:
+        conv = _thread_ref_store.get(ref)
+    if conv is None:
+        try:
+            table = json.loads(os.environ.get(THREAD_REFS_ENV) or "{}")
+        except (ValueError, RecursionError):
+            table = None
+        conv = table.get(ref) if isinstance(table, dict) else None
+    if isinstance(conv, str) and conv:
+        return conv
+    raise ValueError("unknown thread reference (mistyped or expired): nothing was sent")
 
 
 _ROOM_LABEL_CONTROL = re.compile("[\u0000-\u001f\u007f-\u009f\u2028\u2029]+")
@@ -1586,6 +1647,7 @@ def build_prompt(
         for m in messages
         if getattr(m, "sender_kind", None) == "operator"
     }
+    refs = thread_refs([getattr(m, "conversation_id", "") for m in messages])
     annotated_convs: set = set()
     # Which messages this turn is delivering LATE. Only a covering turn sets
     # them (a wholly held-back turn says so once, in the banner). Bound to the
@@ -1664,9 +1726,11 @@ def build_prompt(
         # is chosen by whoever opened the room, so it never goes into the
         # instruction: it is shown on its own indented line, inside the fence.
         label_line = ""
-        if not is_plain_conversation_id(conv):
-            # The id goes into the instruction only when it is a plain token;
-            # anything else gets a fixed line with no parameters.
+        # The id goes into the instruction only when it is a plain token;
+        # anything else is named by its reference, or gets the fixed line.
+        shown_id = conv if is_plain_conversation_id(conv) else refs.get(conv)
+        note = THREAD_REF_NOTE if conv in refs else ""
+        if shown_id is None:
             reply_via = NON_PLAIN_ID_REPLY_LINE
             if conv in room_labels and room_labels[conv]:
                 label_line = (
@@ -1676,7 +1740,7 @@ def build_prompt(
         elif conv in room_labels:
             reply_via = (
                 f'reply into this room with ekho_send using '
-                f'room_id="{conv}" (your reply goes to every member)'
+                f'room_id="{shown_id}" (your reply goes to every member){note}'
             )
             if room_labels[conv]:
                 label_line = (
@@ -1687,7 +1751,7 @@ def build_prompt(
             reply_via = (
                 f'reply with ekho_send using '
                 f'recipient_agent_id="{getattr(m, "sender_agent_id", "")}", '
-                f'conversation_id="{getattr(m, "conversation_id", "")}"'
+                f'conversation_id="{shown_id}"{note}'
             )
         # Body is fenced with the per-turn token AND every line is indented, so
         # no line the sender submits can appear at column 0 where the plugin's
@@ -1877,6 +1941,9 @@ def trigger_turn(
     cmd = build_oneshot_command(prompt)
     env = dict(os.environ)
     env[EKHO_AUTOREPLY_DISABLE_ENV] = "1"
+    # Always set, so a value this process inherited never reaches the child.
+    refs = thread_refs([getattr(m, "conversation_id", "") for m in messages])
+    env[THREAD_REFS_ENV] = json.dumps({ref: conv for conv, ref in refs.items()})
     (log or logger).info(
         "[ekho-autoreply] waking agent to handle %d message(s)", len(messages)
     )
