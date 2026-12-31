@@ -1651,7 +1651,7 @@ function addressingNote(m: InboxMessage, selfAgentId: string | undefined, names:
 
 /** An id that may be written into a reply line; every id the relay and plugins make fits. */
 export const isPlainConversationId = (id: unknown): id is string =>
-  typeof id === "string" && /^(?!ekho-ref1\.)[A-Za-z0-9._:-]{1,200}$/.test(id);
+  typeof id === "string" && /^[A-Za-z0-9._:-]{1,200}$/.test(id) && !looksLikeThreadRef(id);
 
 /** Marks a reference that stands in for an id that is not plain: marker, 8 hex digits of the
  *  id's SHA-256, a dot, the id in base64url. Any process, and the Hermes plugin, reads it. */
@@ -1666,13 +1666,31 @@ export function threadRef(id: unknown): string | undefined {
   return `${THREAD_REF_MARKER}${createHash("sha256").update(bytes).digest("hex").slice(0, 8)}.${bytes.toString("base64url")}`;
 }
 
-/** The id behind a reference. A value with the marker that is not the exact string
- *  `threadRef` makes for an id throws; one without it is a raw id, returned untouched. */
-export function resolveThreadRef(value: string): string {
-  if (!value.startsWith(THREAD_REF_MARKER)) return value;
+/** The id, when `value` is the exact string `threadRef` makes for one. */
+function decodeThreadRef(value: string): string | undefined {
   const id = Buffer.from(value.slice(THREAD_REF_MARKER.length + 9), "base64url").toString("utf8");
-  if (threadRef(id) === value) return id;
-  throw new Error(`the "${THREAD_REF_MARKER}" id is not an exact reply reference; copy it whole from the reply line (nothing was sent)`);
+  return threadRef(id) === value ? id : undefined;
+}
+
+/** A reference, or possibly a damaged one: it starts like the marker, or it ends in the
+ *  checksum and id of a real reference. `ekho_send` never takes such a value as a raw id. */
+function looksLikeThreadRef(value: string): boolean {
+  if (/^[ \t\r\n]*ekho-?ref(?![a-z])/i.test(value)) return true;
+  const tail = /[0-9a-f]{8}\.[A-Za-z0-9_-]+$/.exec(value)?.[0];
+  return tail !== undefined && decodeThreadRef(THREAD_REF_MARKER + tail) !== undefined;
+}
+
+/** How `ekho_inbox` shows an id: as it is, unless `ekho_send` would not take it back that way. */
+export const shownThreadId = (id: unknown): unknown =>
+  typeof id === "string" && looksLikeThreadRef(id) ? threadRef(id) ?? id : id;
+
+/** The id behind a reference. A possibly damaged reference throws; any other value is a
+ *  raw id, returned untouched. */
+export function resolveThreadRef(value: string): string {
+  if (!looksLikeThreadRef(value)) return value;
+  const id = value.startsWith(THREAD_REF_MARKER) ? decodeThreadRef(value) : undefined;
+  if (id !== undefined) return id;
+  throw new Error(`the "${THREAD_REF_MARKER}" id is not an exact reply reference; copy it whole from the reply line or ekho_inbox (nothing was sent)`);
 }
 
 const THREAD_REF_NOTE = " (that id is a stand-in this plugin made for the thread's own id; copy it exactly)";

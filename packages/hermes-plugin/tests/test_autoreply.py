@@ -3661,10 +3661,19 @@ def test_r1_id_with_no_reference_gets_the_fixed_line_beside_unchanged_plain_ids(
 
 
 @pytest.mark.parametrize("raw", [
-    None, "plain-1", "ops handoff", "ekho-thread-planning", "ekho-thread-b3BzIGhhbmRvZmY", "ekho-ref1", " ekho-ref1.8b410e2c.b3BzIGhhbmRvZmY",
+    None, "plain-1", "ops handoff", "ekho-thread-planning", "ekho-thread-b3BzIGhhbmRvZmY", "ekho-refund", "notes.8b410e2d.b3BzIGhhbmRvZmY",
 ])
-def test_r1_a_value_without_the_marker_is_a_raw_id(raw):
-    assert autoreply.resolve_thread_ref(raw) == raw
+def test_r1_a_value_unlike_a_reference_is_a_raw_id_shown_as_it_is(raw):
+    assert autoreply.resolve_thread_ref(raw) == raw and autoreply.shown_thread_id(raw) == raw
+
+
+# The OpenClaw suite holds the same list. Main took these raw; the inbox now shows a reference that send takes back.
+@pytest.mark.parametrize("raw", ["ekho-ref1.notes", "ekho-ref1", "ekho-ref.x", "ekho-ref1.8b410e2c.b3BzIGhhbmRvZmY", "x.8b410e2c.b3BzIGhhbmRvZmY"])
+def test_r1_a_raw_id_that_looks_like_a_reference_is_shown_as_one_and_round_trips(raw):
+    shown = format_inbox([_r1_msg(raw)], operator_trusted=False)["messages"][0]["conversation_id"]
+    assert shown.startswith("ekho-ref1.") and shown != raw and autoreply.resolve_thread_ref(shown) == raw
+    (line,) = _r1_lines(build_prompt([_r1_msg(raw)], operator_trusted=False))
+    assert f'conversation_id="{shown}"' in line
 
 
 def test_r1_a_marked_value_that_is_not_an_exact_reference_is_refused():
@@ -3676,6 +3685,9 @@ def test_r1_a_marked_value_that_is_not_an_exact_reference_is_refused():
     )]
     for i in range(len("ekho-ref1."), len(ref)):  # every shortened and every one-character-changed copy
         bad += [ref[:i], ref[:i] + ("1" if ref[i] == "0" else "0") + ref[i + 1:]]
+    for i in range(len("ekho-ref1.")):  # the marker: one character changed, dropped or doubled, or cut off after "ekho-ref"
+        bad += [ref[:i] + ("_" if ref[i] == "-" else "-") + ref[i + 1:], ref[:i] + ref[i + 1:], ref[:i + 1] + ref[i:]]
+    bad += ["ekho-ref", "ekho-ref1", "ekho-ref1-8b410e2c.b3Bz", f" {ref}", f"id={ref}", ref[10:]]
     for value in bad:
         with pytest.raises(ValueError, match="not an exact reply reference"):
             autoreply.resolve_thread_ref(value)

@@ -1245,13 +1245,13 @@ def _attachments_note(msg: Any, local_for_msg: Optional[Sequence[Any]]) -> str:
 
 
 # An id that may be written into a reply line; every id the relay and plugins make fits.
-_PLAIN_CONVERSATION_ID = re.compile(r"(?!ekho-ref1\.)[A-Za-z0-9._:-]{1,200}")
+_PLAIN_CONVERSATION_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
 # Shown instead of a reply line when the id is neither plain nor given a reference.
 NON_PLAIN_ID_REPLY_LINE = "this thread's id is not in a plain form, so no reply can be sent from this turn (do not call ekho_send for it)"
 
 
 def is_plain_conversation_id(value: Any) -> bool:
-    return isinstance(value, str) and _PLAIN_CONVERSATION_ID.fullmatch(value) is not None
+    return isinstance(value, str) and _PLAIN_CONVERSATION_ID.fullmatch(value) is not None and not _looks_like_thread_ref(value)
 
 
 # Marks a reference that stands in for an id that is not plain: marker, 8 hex digits of the
@@ -1272,19 +1272,43 @@ def thread_ref(conv: Any) -> Optional[str]:
     return f"{THREAD_REF_MARKER}{hashlib.sha256(raw).hexdigest()[:8]}.{encoded}"
 
 
-def resolve_thread_ref(value: Any) -> Any:
-    """The id behind a reference. A value with the marker that is not the exact string
-    ``thread_ref`` makes for an id raises; one without it is a raw id, returned untouched."""
-    if not isinstance(value, str) or not value.startswith(THREAD_REF_MARKER):
-        return value
+def _decode_thread_ref(value: str) -> Optional[str]:
+    """The id, when ``value`` is the exact string ``thread_ref`` makes for one."""
     body = value[len(THREAD_REF_MARKER) + 9:]
     try:
         conv = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8")
     except ValueError:  # bad base64 or bad UTF-8
-        conv = None
-    if thread_ref(conv) == value:
+        return None
+    return conv if thread_ref(conv) == value else None
+
+
+_THREAD_REF_START = re.compile(r"[ \t\r\n]*ekho-?ref(?![a-z])", re.ASCII | re.IGNORECASE)
+_THREAD_REF_TAIL = re.compile(r"[0-9a-f]{8}\.[A-Za-z0-9_-]+\Z")
+
+
+def _looks_like_thread_ref(value: str) -> bool:
+    """A reference, or possibly a damaged one: it starts like the marker, or it ends in the
+    checksum and id of a real reference. ``ekho_send`` never takes such a value as a raw id."""
+    if _THREAD_REF_START.match(value):
+        return True
+    tail = _THREAD_REF_TAIL.search(value)
+    return tail is not None and _decode_thread_ref(THREAD_REF_MARKER + tail.group()) is not None
+
+
+def shown_thread_id(conv: Any) -> Any:
+    """How ``ekho_inbox`` shows an id: as it is, unless ``ekho_send`` would not take it back that way."""
+    return (thread_ref(conv) or conv) if isinstance(conv, str) and _looks_like_thread_ref(conv) else conv
+
+
+def resolve_thread_ref(value: Any) -> Any:
+    """The id behind a reference. A possibly damaged reference raises; any other value is a
+    raw id, returned untouched."""
+    if not isinstance(value, str) or not _looks_like_thread_ref(value):
+        return value
+    conv = _decode_thread_ref(value) if value.startswith(THREAD_REF_MARKER) else None
+    if conv is not None:
         return conv
-    raise ValueError(f'the "{THREAD_REF_MARKER}" id is not an exact reply reference; copy it whole from the reply line (nothing was sent)')
+    raise ValueError(f'the "{THREAD_REF_MARKER}" id is not an exact reply reference; copy it whole from the reply line or ekho_inbox (nothing was sent)')
 
 
 _ROOM_LABEL_CONTROL = re.compile("[\u0000-\u001f\u007f-\u009f\u2028\u2029]+")

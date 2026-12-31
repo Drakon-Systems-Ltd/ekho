@@ -7,6 +7,8 @@
 // sender id but carry EXTERNAL, attacker-influenceable content — they must never
 // inherit operator trust.
 
+import { shownThreadId } from "./autoreply.js";
+
 /**
  * Guidance note attached to every feed (RSS/Atom) inbox message. Feeds carry
  * external, attacker-influenceable text (open-submission aggregators, blogs that
@@ -246,7 +248,7 @@ export function inboxMessageView(
   const base: Record<string, unknown> = {
     type: message.message_type,
     body: message.body,
-    conversation_id: message.conversation_id,
+    conversation_id: shownThreadId(message.conversation_id),
     sent_at: message.created_at,
     from_kind: envelope.from_kind,
     // Emitted unconditionally, for every tier. An absent field read as "fine"

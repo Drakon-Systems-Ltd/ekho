@@ -35,7 +35,7 @@ import {
   withLocalRoomCap,
   boundedChildMessageIds,
   CHILD_MESSAGE_ID_MAX_LENGTH,
-  CHILD_MESSAGE_IDS_ENV, NON_PLAIN_ID_REPLY_LINE, resolveThreadRef, threadRef
+  CHILD_MESSAGE_IDS_ENV, NON_PLAIN_ID_REPLY_LINE, resolveThreadRef, shownThreadId, threadRef
 } from "../src/autoreply";
 import { makeSnapshotVerifier, NO_SNAPSHOT_VERIFICATION } from "../src/verification";
 import { inboxMessageView } from "../src/inbox-trust";
@@ -2062,8 +2062,21 @@ describe("room row kept for deferred turns, plain ids on reply lines (#243 R1)",
   });
 
   it.each([
-    "plain-1", "ops handoff", "ekho-thread-planning", "ekho-thread-b3BzIGhhbmRvZmY", "ekho-ref1", " ekho-ref1.8b410e2c.b3BzIGhhbmRvZmY"
-  ])("a value without the marker is a raw id: %s", (raw) => expect(resolveThreadRef(raw)).toBe(raw));
+    "plain-1", "ops handoff", "ekho-thread-planning", "ekho-thread-b3BzIGhhbmRvZmY", "ekho-refund", "notes.8b410e2d.b3BzIGhhbmRvZmY"
+  ])("a value unlike a reference is a raw id, shown as it is: %s", (raw) => {
+    expect(resolveThreadRef(raw)).toBe(raw);
+    expect(shownThreadId(raw)).toBe(raw);
+  });
+
+  // The Hermes suite holds the same list. Main took these raw; the inbox now shows a reference that send takes back.
+  it.each(["ekho-ref1.notes", "ekho-ref1", "ekho-ref.x", "ekho-ref1.8b410e2c.b3BzIGhhbmRvZmY", "x.8b410e2c.b3BzIGhhbmRvZmY"])(
+    "a raw id that looks like a reference is shown as one everywhere, and round-trips: %s", (raw) => {
+      const shown = inboxMessageView({ conversation_id: raw }, null, { operatorTrusted: false }).conversation_id as string;
+      expect(shown).toMatch(/^ekho-ref1\.[0-9a-f]{8}\./);
+      expect(shown).not.toBe(raw);
+      expect(resolveThreadRef(shown)).toBe(raw);
+      expect(replyLines(build([raw]))).toEqual([expect.stringContaining(`conversation_id="${shown}"`)]);
+    });
 
   it("a marked value that is not an exact reference is refused", () => {
     const ref = "ekho-ref1.8b410e2c.b3BzIGhhbmRvZmY";
@@ -2074,6 +2087,9 @@ describe("room row kept for deferred turns, plain ids on reply lines (#243 R1)",
     ].map((rest) => `ekho-ref1.${rest}`);
     for (let i = "ekho-ref1.".length; i < ref.length; i++) // every shortened and every one-character-changed copy
       bad.push(ref.slice(0, i), ref.slice(0, i) + (ref[i] === "0" ? "1" : "0") + ref.slice(i + 1));
+    for (let i = 0; i < "ekho-ref1.".length; i++) // the marker: one character changed, dropped or doubled, or cut off after "ekho-ref"
+      bad.push(ref.slice(0, i) + (ref[i] === "-" ? "_" : "-") + ref.slice(i + 1), ref.slice(0, i) + ref.slice(i + 1), ref.slice(0, i + 1) + ref.slice(i));
+    bad.push("ekho-ref", "ekho-ref1", "ekho-ref1-8b410e2c.b3Bz", ` ${ref}`, `id=${ref}`, ref.slice(10));
     for (const value of bad) expect(() => resolveThreadRef(value), value).toThrow("not an exact reply reference");
   });
 });
