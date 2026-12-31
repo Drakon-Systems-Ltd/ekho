@@ -156,19 +156,15 @@ async function executeEkhoSend(
   config: EkhoPluginConfig,
   originSessionId?: string
 ) {
-  const givenRoomId = typeof room_id === "string" ? room_id.trim() : "";
-  if (!givenRoomId && !recipient_agent_id) {
+  const roomId = typeof room_id === "string" ? room_id.trim() : "";
+  if (!roomId && !recipient_agent_id) {
     throw new Error("provide recipient_agent_id (an agent id or 'broadcast') or room_id");
   }
-  // The reply line may name a thread by the plugin's stand-in reference. Resolve
-  // it first: an unknown one must fail before anything is uploaded or sent.
-  const givenId = givenRoomId || conversation_id;
-  const threadId = givenId ? resolveThreadRef(givenId) : "";
-  const roomId = givenRoomId ? threadId : "";
   const { client, credentials } = await ensureConnected(config);
   // A room send threads under the room id (the room IS the conversation);
   // otherwise use the supplied conversation id or mint a fresh one.
-  const conversationId = threadId || `oc-${Date.now()}`;
+  // Either may be the stand-in reference shown on a reply line (#243).
+  const conversationId = resolveThreadRef(roomId || conversation_id || `oc-${Date.now()}`);
   const stamp = `oc-${Date.now()}`;
 
   // Upload any attachments first; collect their server-issued ids to bind
@@ -189,7 +185,7 @@ async function executeEkhoSend(
 
   const recipient =
     roomId
-      ? { kind: "group", id: roomId }
+      ? { kind: "group", id: conversationId }
       : recipient_agent_id === "broadcast"
       ? { kind: "broadcast" }
       : { kind: "agent", id: recipient_agent_id };
@@ -238,9 +234,8 @@ async function executeEkhoSend(
   return {
     sent: true,
     message_id: result.message_id,
-    // Echo what the caller gave (a reference stays a reference), not the raw id.
-    conversation_id: givenId || conversationId,
-    ...(givenRoomId ? { room_id: givenRoomId } : {}),
+    conversation_id: roomId || conversation_id || conversationId, // as given: a reference stays one
+    ...(roomId ? { room_id: roomId } : {}),
     attachments: attachmentIds
   };
 }

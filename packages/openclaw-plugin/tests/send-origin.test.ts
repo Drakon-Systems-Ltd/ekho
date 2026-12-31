@@ -1,5 +1,5 @@
-import { describe, it, expect, afterEach, beforeEach, vi } from "vitest";
-import { EKHO_ORIGIN_STAMP, threadRefs, THREAD_REFS_ENV } from "../src/autoreply";
+import { describe, it, expect, beforeEach, vi } from "vitest";
+import { EKHO_ORIGIN_STAMP } from "../src/autoreply";
 
 /**
  * End-to-end wiring proof for #17: the metadata that actually reaches
@@ -115,36 +115,16 @@ describe("ekho_send origin stamping (#17)", () => {
   });
 });
 
-describe("thread references resolve on the real send path (#243)", () => {
-  beforeEach(() => { sentPayloads.length = 0; });
-  afterEach(() => vi.unstubAllEnvs());
-  const send = async (params: Record<string, unknown>) =>
-    (await (await ekhoSendFactory())({}).execute("call_1", { message: "hi", ...params })).details as Record<string, unknown>;
-
-  it.each(["store", "env"])("a free-form id reaches the wire via the %s", async (via) => {
-    for (const id of ["ops handoff", "ctx/42", 'q"\nid']) {
-      const ref = threadRefs([id]).get(id)!;
-      if (via === "env") {
-        // The tool in the spawned child: no store, only the env.
-        delete (globalThis as Record<symbol, unknown>)[Symbol.for("ekho-adapter.thread-refs")];
-        vi.stubEnv(THREAD_REFS_ENV, JSON.stringify({ [ref]: id }));
-      }
-      expect((await send({ recipient_agent_id: "agent_b", conversation_id: ref })).conversation_id).toBe(ref);
-      expect(sentPayloads.at(-1)!.conversation_id).toBe(id);
-      expect((await send({ room_id: ref })).room_id).toBe(ref);
-      expect(sentPayloads.at(-1)).toMatchObject({ conversation_id: id, recipient: { kind: "group", id } });
-    }
-  });
-
-  it("an unknown or mistyped reference errors before anything is read, uploaded or sent", async () => {
-    for (const ref of ["ekho-thread-0123456789abcdef", "ekho-thread-01234", " ekho-thread-0123456789abcdef"]) {
-      for (const env of ["{}", "not json", "null", `{"${ref.trim()}":7}`]) {
-        vi.stubEnv(THREAD_REFS_ENV, env);
-        for (const target of [{ recipient_agent_id: "agent_b", conversation_id: ref }, { room_id: ref }]) {
-          await expect(send({ ...target, attachment_paths: ["missing.txt"] })).rejects.toThrow(/unknown thread reference/);
-        }
-      }
-    }
-    expect(sentPayloads).toHaveLength(0);
-  });
+// Literals: nothing in this process ever made the reference, as after a restart.
+it.each([
+  ["ekho-thread-b3BzIGhhbmRvZmY", "ops handoff"],
+  ["ops handoff", "ops handoff"],
+  ["ekho-thread-planning", "ekho-thread-planning"]
+])("ekho_send given %s sends to %s and echoes what it was given (#243)", async (given, id) => {
+  const tool = (await ekhoSendFactory())({});
+  const send = async (to: object) => (await tool.execute("call_1", { message: "hi", ...to })).details;
+  expect(await send({ recipient_agent_id: "agent_b", conversation_id: given })).toMatchObject({ conversation_id: given });
+  expect(sentPayloads.at(-1)!.conversation_id).toBe(id);
+  expect(await send({ room_id: given })).toMatchObject({ room_id: given });
+  expect(sentPayloads.at(-1)).toMatchObject({ conversation_id: id, recipient: { kind: "group", id } });
 });

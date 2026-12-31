@@ -221,13 +221,6 @@ def _handle_ekho_send(args: dict, **kw) -> str:
     conversation_id = args.get("conversation_id") or None
     attachment_paths = args.get("attachment_paths") or []
 
-    # The reply line may name a thread by the plugin's stand-in reference. Resolve
-    # it first: an unknown one must fail before anything is uploaded or sent.
-    try:
-        thread_id = resolve_thread_ref(room_id or conversation_id)
-    except ValueError as exc:
-        return _tool_error(str(exc))
-
     try:
         conn = ensure_connected(config)
     except Exception as exc:  # noqa: BLE001
@@ -243,9 +236,10 @@ def _handle_ekho_send(args: dict, **kw) -> str:
     payload = build_send_input(
         recipient,
         message,
-        conversation_id=thread_id,
+        # Either may be the stand-in reference shown on a reply line (#243).
+        conversation_id=resolve_thread_ref(conversation_id),
         attachment_ids=attachment_ids,
-        room_id=thread_id if room_id else None,
+        room_id=resolve_thread_ref(room_id) or None,
         # #17: only stamped if Hermes actually named the session (see
         # resolve_origin_session_id) — otherwise the field is absent, not faked.
         origin_session_id=resolve_origin_session_id(kw) or None,
@@ -288,7 +282,7 @@ def _handle_ekho_send(args: dict, **kw) -> str:
     out = {
         "sent": True,
         "message_id": getattr(result, "message_id", None),
-        # As the caller gave it: a reference is not swapped for the raw id.
+        # As given: a reference stays one.
         "conversation_id": room_id or conversation_id or payload.get("conversation_id"),
         "recipient": room_id or recipient,
         "attachments": attachment_ids,
