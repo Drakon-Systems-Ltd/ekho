@@ -102,9 +102,9 @@ def test_send_requires_a_target(relay_env, monkeypatch):
 
 # Literals: nothing in this process ever made the reference, as after a restart.
 @pytest.mark.parametrize("given, conv", [
-    ("ekho-thread-b3BzIGhhbmRvZmY", "ops handoff"),
-    ("ops handoff", "ops handoff"),
-    ("ekho-thread-planning", "ekho-thread-planning"),
+    ("ekho-ref1.8b410e2c.b3BzIGhhbmRvZmY", "ops handoff"),
+    ("ekho-ref1.d55e600b.IG9wcyA", " ops "),
+    ("ekho-thread-b3BzIGhhbmRvZmY", "ekho-thread-b3BzIGhhbmRvZmY"),
 ])
 def test_send_resolves_a_reference_and_echoes_what_it_was_given(relay_env, monkeypatch, given, conv):
     conn = _FakeConn()
@@ -113,3 +113,9 @@ def test_send_resolves_a_reference_and_echoes_what_it_was_given(relay_env, monke
         out = json.loads(plugin._handle_ekho_send({**to, "message": "reply"}))
         assert conn.client.sent["conversation_id"] == conv and out["conversation_id"] == given
     assert conn.client.sent["recipient"] == {"kind": "group", "id": conv} and out["room_id"] == given
+    # A shortened reference is refused before anything is uploaded or sent.
+    conn.client.sent = None
+    monkeypatch.setattr(plugin, "upload_paths", lambda client, paths: pytest.fail("uploaded"))
+    for to in ({"recipient_agent_id": "agent_b", "conversation_id": "ekho-ref1.8b410e2c.b3Bz"}, {"room_id": "ekho-ref1.8b410e2c.b3Bz"}):
+        out = json.loads(plugin._handle_ekho_send({**to, "message": "reply"}))
+        assert "not an exact reply reference" in out["error"] and conn.client.sent is None

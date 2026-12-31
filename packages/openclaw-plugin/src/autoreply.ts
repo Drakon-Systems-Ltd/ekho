@@ -1650,38 +1650,34 @@ function addressingNote(m: InboxMessage, selfAgentId: string | undefined, names:
 }
 
 /** An id that may be written into a reply line; every id the relay and plugins make fits. */
-const PLAIN_CONVERSATION_ID = /^(?!ekho-thread-)[A-Za-z0-9._:-]{1,200}$/;
-export function isPlainConversationId(id: unknown): id is string {
-  return typeof id === "string" && PLAIN_CONVERSATION_ID.test(id);
-}
+export const isPlainConversationId = (id: unknown): id is string =>
+  typeof id === "string" && /^(?!ekho-ref1\.)[A-Za-z0-9._:-]{1,200}$/.test(id);
 
-/** A thread reference stands in for an id that is not plain: this prefix plus the id's
- *  UTF-8 bytes in base64url, so any process can decode it. The Hermes plugin makes
- *  the same one. An id that itself starts with the prefix is encoded too. */
-const THREAD_REF_PREFIX = "ekho-thread-";
+/** Marks a reference that stands in for an id that is not plain: marker, 8 hex digits of the
+ *  id's SHA-256, a dot, the id in base64url. Any process, and the Hermes plugin, reads it. */
+const THREAD_REF_MARKER = "ekho-ref1.";
 const THREAD_REF_ID_MAX_BYTES = 2048; // of the id; keeps the reply line under 3 KB
 
-/** The reference for an id that is not plain. None for a plain or empty id, one
- *  over the size limit, or one that UTF-8 cannot carry (a lone surrogate). */
+/** None for a plain or empty id, one over the size limit, or one UTF-8 cannot carry (a lone surrogate). */
 export function threadRef(id: unknown): string | undefined {
   if (typeof id !== "string" || !id || isPlainConversationId(id)) return undefined;
   const bytes = Buffer.from(id, "utf8");
   if (bytes.length > THREAD_REF_ID_MAX_BYTES || bytes.toString("utf8") !== id) return undefined;
-  return THREAD_REF_PREFIX + bytes.toString("base64url");
+  return `${THREAD_REF_MARKER}${createHash("sha256").update(bytes).digest("hex").slice(0, 8)}.${bytes.toString("base64url")}`;
 }
 
-/** The id behind a reference. Only the exact string `threadRef` makes for an id
- *  is decoded; anything else is a raw id and is returned untouched. */
+/** The id behind a reference. A value with the marker that is not the exact string
+ *  `threadRef` makes for an id throws; one without it is a raw id, returned untouched. */
 export function resolveThreadRef(value: string): string {
-  if (!value.startsWith(THREAD_REF_PREFIX)) return value;
-  const id = Buffer.from(value.slice(THREAD_REF_PREFIX.length), "base64url").toString("utf8");
-  return threadRef(id) === value ? id : value;
+  if (!value.startsWith(THREAD_REF_MARKER)) return value;
+  const id = Buffer.from(value.slice(THREAD_REF_MARKER.length + 9), "base64url").toString("utf8");
+  if (threadRef(id) === value) return id;
+  throw new Error(`the "${THREAD_REF_MARKER}" id is not an exact reply reference; copy it whole from the reply line (nothing was sent)`);
 }
 
 const THREAD_REF_NOTE = " (that id is a stand-in this plugin made for the thread's own id; copy it exactly)";
 /** Shown instead of a reply line when the id is neither plain nor given a reference. */
-export const NON_PLAIN_ID_REPLY_LINE =
-  "this thread's id is not in a plain form, so no reply can be sent from this turn (do not call ekho_send for it)";
+export const NON_PLAIN_ID_REPLY_LINE = "this thread's id is not in a plain form, so no reply can be sent from this turn (do not call ekho_send for it)";
 
 /** Collapse whitespace (incl. newlines) to a single space so an untrusted
  *  single-line field — a display name or attachment filename — can't inject

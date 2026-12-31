@@ -136,7 +136,7 @@ def build_send_input(
     actually supplies one: a missing field is honest, an invented one (a fresh
     uuid per send, a pid) would claim a different session sent every message.
     """
-    room = (room_id or "").strip()
+    room = room_id or ""  # the caller has trimmed it
     if room:
         recipient: Dict[str, Any] = {"kind": "group", "id": room}
     elif recipient_agent_id == "broadcast":

@@ -117,9 +117,9 @@ describe("ekho_send origin stamping (#17)", () => {
 
 // Literals: nothing in this process ever made the reference, as after a restart.
 it.each([
-  ["ekho-thread-b3BzIGhhbmRvZmY", "ops handoff"],
-  ["ops handoff", "ops handoff"],
-  ["ekho-thread-planning", "ekho-thread-planning"]
+  ["ekho-ref1.8b410e2c.b3BzIGhhbmRvZmY", "ops handoff"],
+  ["ekho-ref1.d55e600b.IG9wcyA", " ops "],
+  ["ekho-thread-b3BzIGhhbmRvZmY", "ekho-thread-b3BzIGhhbmRvZmY"]
 ])("ekho_send given %s sends to %s and echoes what it was given (#243)", async (given, id) => {
   const tool = (await ekhoSendFactory())({});
   const send = async (to: object) => (await tool.execute("call_1", { message: "hi", ...to })).details;
@@ -127,4 +127,8 @@ it.each([
   expect(sentPayloads.at(-1)!.conversation_id).toBe(id);
   expect(await send({ room_id: given })).toMatchObject({ room_id: given });
   expect(sentPayloads.at(-1)).toMatchObject({ conversation_id: id, recipient: { kind: "group", id } });
+  const before = sentPayloads.length; // a shortened reference is refused before any file is read, uploaded or sent
+  for (const to of [{ recipient_agent_id: "agent_b", conversation_id: "ekho-ref1.8b410e2c.b3Bz" }, { room_id: "ekho-ref1.8b410e2c.b3Bz" }])
+    await expect(send({ ...to, attachment_paths: ["none.txt"] })).rejects.toThrow("not an exact reply reference");
+  expect(sentPayloads).toHaveLength(before);
 });

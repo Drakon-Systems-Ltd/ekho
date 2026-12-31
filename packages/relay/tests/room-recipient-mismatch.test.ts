@@ -89,12 +89,10 @@ describe("room fan-out vs signed recipient (#12)", () => {
   });
 
   it("an operator send under a room id with an agent recipient is a real room delivery (#243 R1)", async () => {
-    // Delivery fans out to every room member: never a private message framed as a room.
     const relay = await createTestRelay();
-    const ids: string[] = [];
+    const ids: string[] = []; // delivery fans out to all of them: never a private message framed as a room
     for (const name of ["A", "B", "C"]) ids.push((await relay.enrollAgent(name)).agent_id);
     const room = await roomWith(relay, ids);
-
     const res = relay.db.createOperatorMessage({
       fleetId: relay.fleetId, operatorId: relay.operatorId, recipientId: ids[1], conversationId: room.id, text: "hi"
     });

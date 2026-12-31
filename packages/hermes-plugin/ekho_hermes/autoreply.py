@@ -1245,51 +1245,46 @@ def _attachments_note(msg: Any, local_for_msg: Optional[Sequence[Any]]) -> str:
 
 
 # An id that may be written into a reply line; every id the relay and plugins make fits.
-_PLAIN_CONVERSATION_ID = re.compile(r"(?!ekho-thread-)[A-Za-z0-9._:-]{1,200}")
+_PLAIN_CONVERSATION_ID = re.compile(r"(?!ekho-ref1\.)[A-Za-z0-9._:-]{1,200}")
 # Shown instead of a reply line when the id is neither plain nor given a reference.
-NON_PLAIN_ID_REPLY_LINE = (
-    "this thread's id is not in a plain form, so no reply can be sent from "
-    "this turn (do not call ekho_send for it)"
-)
+NON_PLAIN_ID_REPLY_LINE = "this thread's id is not in a plain form, so no reply can be sent from this turn (do not call ekho_send for it)"
 
 
 def is_plain_conversation_id(value: Any) -> bool:
     return isinstance(value, str) and _PLAIN_CONVERSATION_ID.fullmatch(value) is not None
 
 
-# A thread reference stands in for an id that is not plain: this prefix plus the id's
-# UTF-8 bytes in base64url, so any process can decode it. The OpenClaw plugin makes
-# the same one. An id that itself starts with the prefix is encoded too.
-THREAD_REF_PREFIX = "ekho-thread-"
+# Marks a reference that stands in for an id that is not plain: marker, 8 hex digits of the
+# id's SHA-256, a dot, the id in base64url. Any process, and the OpenClaw plugin, reads it.
+THREAD_REF_MARKER = "ekho-ref1."
 THREAD_REF_ID_MAX_BYTES = 2048  # of the id; keeps the reply line under 3 KB
 THREAD_REF_NOTE = " (that id is a stand-in this plugin made for the thread's own id; copy it exactly)"
 
 
 def thread_ref(conv: Any) -> Optional[str]:
-    """The reference for an id that is not plain. None for a plain or empty id,
-    one over the size limit, or one UTF-8 cannot carry (a lone surrogate)."""
+    """None for a plain or empty id, one over the size limit, or one UTF-8 cannot carry (a lone surrogate)."""
     if not isinstance(conv, str) or not conv or is_plain_conversation_id(conv):
         return None
-    try:
-        raw = conv.encode("utf-8")
-    except UnicodeEncodeError:
+    raw = conv.encode("utf-8", "replace")
+    if len(raw) > THREAD_REF_ID_MAX_BYTES or raw.decode("utf-8") != conv:
         return None
-    if len(raw) > THREAD_REF_ID_MAX_BYTES:
-        return None
-    return THREAD_REF_PREFIX + base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    encoded = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    return f"{THREAD_REF_MARKER}{hashlib.sha256(raw).hexdigest()[:8]}.{encoded}"
 
 
 def resolve_thread_ref(value: Any) -> Any:
-    """The id behind a reference. Only the exact string ``thread_ref`` makes for
-    an id is decoded; anything else is a raw id and is returned untouched."""
-    if not isinstance(value, str) or not value.startswith(THREAD_REF_PREFIX):
+    """The id behind a reference. A value with the marker that is not the exact string
+    ``thread_ref`` makes for an id raises; one without it is a raw id, returned untouched."""
+    if not isinstance(value, str) or not value.startswith(THREAD_REF_MARKER):
         return value
-    body = value[len(THREAD_REF_PREFIX):]
+    body = value[len(THREAD_REF_MARKER) + 9:]
     try:
         conv = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8")
     except ValueError:  # bad base64 or bad UTF-8
-        return value
-    return conv if thread_ref(conv) == value else value
+        conv = None
+    if thread_ref(conv) == value:
+        return conv
+    raise ValueError(f'the "{THREAD_REF_MARKER}" id is not an exact reply reference; copy it whole from the reply line (nothing was sent)')
 
 
 _ROOM_LABEL_CONTROL = re.compile("[\u0000-\u001f\u007f-\u009f\u2028\u2029]+")
@@ -1689,8 +1684,7 @@ def build_prompt(
         label_line = ""
         # Only a plain id is written there; any other is named by its reference.
         ref = thread_ref(conv)
-        shown_id = ref or conv
-        note = THREAD_REF_NOTE if ref else ""
+        shown_id, note = (ref, THREAD_REF_NOTE) if ref else (conv, "")
         if conv in room_labels:
             reply_via = (
                 f'reply into this room with ekho_send using '
