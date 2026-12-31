@@ -18,7 +18,7 @@ import {
   type EkhoPluginConfig
 } from "./connection.js";
 import { registerModelCallHooks } from "./model-call-hooks.js";
-import { boundedChildMessageIds, CHILD_MESSAGE_IDS_ENV, effectiveConversationBudget, getCachedInbox, normalizeTurnBudget } from "./autoreply.js";
+import { boundedChildMessageIds, CHILD_MESSAGE_IDS_ENV, effectiveConversationBudget, getCachedInbox, normalizeTurnBudget, resolveThreadRef } from "./autoreply.js";
 import { buildSendMetadata, resolveOriginSessionId } from "./origin.js";
 import { buildSignedSendFields } from "./verification.js";
 import { inboxMessageView } from "./inbox-trust.js";
@@ -163,7 +163,8 @@ async function executeEkhoSend(
   const { client, credentials } = await ensureConnected(config);
   // A room send threads under the room id (the room IS the conversation);
   // otherwise use the supplied conversation id or mint a fresh one.
-  const conversationId = roomId || conversation_id || `oc-${Date.now()}`;
+  // Either may be the stand-in reference shown on a reply line (#243).
+  const conversationId = resolveThreadRef(roomId || conversation_id || `oc-${Date.now()}`);
   const stamp = `oc-${Date.now()}`;
 
   // Upload any attachments first; collect their server-issued ids to bind
@@ -184,7 +185,7 @@ async function executeEkhoSend(
 
   const recipient =
     roomId
-      ? { kind: "group", id: roomId }
+      ? { kind: "group", id: conversationId }
       : recipient_agent_id === "broadcast"
       ? { kind: "broadcast" }
       : { kind: "agent", id: recipient_agent_id };
@@ -233,7 +234,7 @@ async function executeEkhoSend(
   return {
     sent: true,
     message_id: result.message_id,
-    conversation_id: conversationId,
+    conversation_id: roomId || conversation_id || conversationId, // as given: a reference stays one
     ...(roomId ? { room_id: roomId } : {}),
     attachments: attachmentIds
   };

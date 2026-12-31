@@ -24,6 +24,7 @@ without Hermes or a real relay present.
 
 from __future__ import annotations
 
+import base64
 import dataclasses
 import hashlib
 import json
@@ -559,7 +560,8 @@ class DeferredDrop(NamedTuple):
 
 
 def build_stash(
-    entries: Sequence[Dict[str, Any]], first_deferred_at: float
+    entries: Sequence[Dict[str, Any]], first_deferred_at: float,
+    room: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """Assemble a stash from its entries.
 
@@ -580,7 +582,23 @@ def build_stash(
         "entries": listed,
         "messages": [e["message"] for e in listed],
         "first_deferred_at": first_deferred_at,
+        # The deferring poll's room row; without one the late turn is framed as direct.
+        **({"room": room} if room else {}),
     }
+
+
+def _room_row(rooms: Optional[Sequence[Any]], conv: str) -> Optional[Dict[str, Any]]:
+    """The (id, name) row for ``conv`` in a poll's room list, or None."""
+    for room in rooms or []:
+        if isinstance(room, dict) and room.get("id") == conv:
+            return {"id": conv, "name": room.get("name")}
+    return None
+
+
+def _rooms_with_stash(rooms: Optional[Sequence[Any]], stash: Dict[str, Any]) -> List[Any]:
+    """This tick's rooms plus the stash's row: a later tick's inbox may be empty."""
+    row = stash.get("room")
+    return [*(rooms or []), *([row] if row and not _room_row(rooms, row["id"]) else [])]
 
 
 def stash_verdicts(stash: Dict[str, Any]) -> Dict[Tuple[Any, str], Any]:
@@ -598,6 +616,7 @@ def stash_deferred(
     messages: List[Any],
     verifications: Optional[Dict[Any, Any]],
     now: float,
+    room: Optional[Dict[str, Any]] = None,
 ) -> List[DeferredDrop]:
     """Stash (or merge into) a conversation's deferred messages so a later tick
     can retry the floor. Dedupes by ``held_key``, keeps the newest slice, and
@@ -653,7 +672,7 @@ def stash_deferred(
             DeferredDrop(conversation_id, overflowed, DEFERRED_OVERFLOW_REASON)
         )
     state.deferred_by_conversation[conversation_id] = build_stash(
-        merged, existing.get("first_deferred_at", now)
+        merged, existing.get("first_deferred_at", now), room or existing.get("room")
     )
     while len(state.deferred_by_conversation) > DEFERRED_CONVERSATION_CAP:
         victim = next(iter(state.deferred_by_conversation))
@@ -1225,6 +1244,78 @@ def _attachments_note(msg: Any, local_for_msg: Optional[Sequence[Any]]) -> str:
     return f"\n    Attachments ({len(metas)}): {'; '.join(parts)}{suffix}"
 
 
+# An id that may be written into a reply line; every id the relay and plugins make fits.
+_PLAIN_CONVERSATION_ID = re.compile(r"[A-Za-z0-9._:-]{1,200}")
+# Shown instead of a reply line when the id is neither plain nor given a reference.
+NON_PLAIN_ID_REPLY_LINE = "this thread's id is not in a plain form, so no reply can be sent from this turn (do not call ekho_send for it)"
+
+
+def is_plain_conversation_id(value: Any) -> bool:
+    return isinstance(value, str) and _PLAIN_CONVERSATION_ID.fullmatch(value) is not None and not _looks_like_thread_ref(value)
+
+
+# Marks a reference that stands in for an id that is not plain: marker, 8 hex digits of the
+# id's SHA-256, a dot, the id in base64url. Any process, and the OpenClaw plugin, reads it.
+THREAD_REF_MARKER = "ekho-ref1."
+THREAD_REF_ID_MAX_BYTES = 2048  # of the id; keeps the reply line under 3 KB
+THREAD_REF_NOTE = " (that id is a stand-in this plugin made for the thread's own id; copy it exactly)"
+
+
+def thread_ref(conv: Any) -> Optional[str]:
+    """None for a plain or empty id, one over the size limit, or one UTF-8 cannot carry (a lone surrogate)."""
+    if not isinstance(conv, str) or not conv or is_plain_conversation_id(conv):
+        return None
+    return None if len(conv.encode("utf-8", "replace")) > THREAD_REF_ID_MAX_BYTES else _encode_thread_ref(conv)
+
+
+def _encode_thread_ref(conv: str) -> Optional[str]:
+    """The reference for an id of any length. The size limit is for reply lines only."""
+    raw = conv.encode("utf-8", "replace")
+    if raw.decode("utf-8") != conv:
+        return None
+    encoded = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+    return f"{THREAD_REF_MARKER}{hashlib.sha256(raw).hexdigest()[:8]}.{encoded}"
+
+
+def _decode_thread_ref(value: str) -> Optional[str]:
+    """The id, when ``value`` is the exact reference of one that needs it."""
+    body = value[len(THREAD_REF_MARKER) + 9:]
+    try:
+        conv = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8")
+    except ValueError:  # bad base64 or bad UTF-8
+        return None
+    return conv if conv and not is_plain_conversation_id(conv) and _encode_thread_ref(conv) == value else None
+
+
+_THREAD_REF_START = re.compile(r"[ \t\r\n]*ekho-?ref(?![a-z])", re.ASCII | re.IGNORECASE)
+_THREAD_REF_TAIL = re.compile(r"[0-9a-f]{8}\.[A-Za-z0-9_-]+\Z")
+
+
+def _looks_like_thread_ref(value: str) -> bool:
+    """A reference, or possibly a damaged one: it starts like the marker, or it ends in the
+    checksum and id of a real reference. ``ekho_send`` never takes such a value as a raw id."""
+    if _THREAD_REF_START.match(value):
+        return True
+    tail = _THREAD_REF_TAIL.search(value)
+    return tail is not None and _decode_thread_ref(THREAD_REF_MARKER + tail.group()) is not None
+
+
+def shown_thread_id(conv: Any) -> Any:
+    """How ``ekho_inbox`` shows an id: as it is, unless ``ekho_send`` would not take it back that way."""
+    return (_encode_thread_ref(conv) or conv) if isinstance(conv, str) and _looks_like_thread_ref(conv) else conv
+
+
+def resolve_thread_ref(value: Any) -> Any:
+    """The id behind a reference. A possibly damaged reference raises; any other value is a
+    raw id, returned untouched."""
+    if not isinstance(value, str) or not _looks_like_thread_ref(value):
+        return value
+    conv = _decode_thread_ref(value) if value.startswith(THREAD_REF_MARKER) else None
+    if conv is not None:
+        return conv
+    raise ValueError(f'the "{THREAD_REF_MARKER}" id is not an exact reply reference; copy it whole from the reply line or ekho_inbox (nothing was sent)')
+
+
 _ROOM_LABEL_CONTROL = re.compile("[\u0000-\u001f\u007f-\u009f\u2028\u2029]+")
 
 
@@ -1620,10 +1711,13 @@ def build_prompt(
         # is chosen by whoever opened the room, so it never goes into the
         # instruction: it is shown on its own indented line, inside the fence.
         label_line = ""
+        # Only a plain id is written there; any other is named by its reference.
+        ref = thread_ref(conv)
+        shown_id, note = (ref, THREAD_REF_NOTE) if ref else (conv, "")
         if conv in room_labels:
             reply_via = (
                 f'reply into this room with ekho_send using '
-                f'room_id="{conv}" (your reply goes to every member)'
+                f'room_id="{shown_id}" (your reply goes to every member){note}'
             )
             if room_labels[conv]:
                 label_line = (
@@ -1634,8 +1728,10 @@ def build_prompt(
             reply_via = (
                 f'reply with ekho_send using '
                 f'recipient_agent_id="{getattr(m, "sender_agent_id", "")}", '
-                f'conversation_id="{getattr(m, "conversation_id", "")}"'
+                f'conversation_id="{shown_id}"{note}'
             )
+        if not ref and not is_plain_conversation_id(conv):
+            reply_via = NON_PLAIN_ID_REPLY_LINE
         # Body is fenced with the per-turn token AND every line is indented, so
         # no line the sender submits can appear at column 0 where the plugin's
         # own "• From …" framing lives — a forged framing line stays visibly
@@ -2184,7 +2280,7 @@ def process_inbox_once(
                     peer_budget_remaining=(
                         {conv: max(0, conv_budget - used)} if conv_budget > 0 else {}
                     ),
-                    rooms=getattr(inbox, "rooms", None),
+                    rooms=_rooms_with_stash(getattr(inbox, "rooms", None), stash),
                     conversation_budgets=room_budgets,
                     # #16: tell the turn it is late, and how late. Without this it
                     # answers a 10-minute-old message as if it were the thread head.
@@ -2272,7 +2368,7 @@ def process_inbox_once(
                 peer_budget_remaining=(
                     {conv: max(0, conv_budget - used)} if conv_budget > 0 else {}
                 ),
-                rooms=getattr(inbox, "rooms", None),
+                rooms=_rooms_with_stash(getattr(inbox, "rooms", None), stash),
                 conversation_budgets=room_budgets,
                 deferred={
                     "conversation_id": conv,
@@ -2434,7 +2530,8 @@ def process_inbox_once(
     for conv, msgs in deferred.items():
         # Neither cap drops anything silently (#78): whatever a stash cannot
         # keep was acked, so it leaves a dead-letter record and a WARNING.
-        for drop in stash_deferred(state, conv, msgs, batch_verdicts, now):
+        room_row = _room_row(getattr(inbox, "rooms", None), conv)
+        for drop in stash_deferred(state, conv, msgs, batch_verdicts, now, room_row):
             if drop.reason == DEFERRED_OVERFLOW_REASON:
                 log.warning(
                     "[ekho-autoreply] deferred conversation %s overflowed the "

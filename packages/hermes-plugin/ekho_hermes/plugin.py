@@ -20,7 +20,7 @@ import os
 from datetime import datetime, timezone
 
 from .attachments import download_inbox_attachments, upload_paths
-from .autoreply import get_cached_inbox
+from .autoreply import get_cached_inbox, resolve_thread_ref
 from .config import EkhoConfig
 from .connection import ensure_connected, start_autoreply_once
 from .credentials import load_or_create_identity
@@ -227,6 +227,8 @@ def _handle_ekho_send(args: dict, **kw) -> str:
         return _tool_error(f"Ekho relay connection failed: {exc}")
 
     try:
+        # Either may be the stand-in reference shown on a reply line (#243).
+        thread_id = resolve_thread_ref(room_id or conversation_id)
         attachment_ids = upload_paths(conn.client, attachment_paths)
     except ValueError as exc:
         return _tool_error(str(exc))
@@ -236,9 +238,9 @@ def _handle_ekho_send(args: dict, **kw) -> str:
     payload = build_send_input(
         recipient,
         message,
-        conversation_id=conversation_id,
+        conversation_id=thread_id,
         attachment_ids=attachment_ids,
-        room_id=room_id or None,
+        room_id=thread_id if room_id else None,
         # #17: only stamped if Hermes actually named the session (see
         # resolve_origin_session_id) — otherwise the field is absent, not faked.
         origin_session_id=resolve_origin_session_id(kw) or None,
@@ -281,7 +283,7 @@ def _handle_ekho_send(args: dict, **kw) -> str:
     out = {
         "sent": True,
         "message_id": getattr(result, "message_id", None),
-        "conversation_id": payload.get("conversation_id"),
+        "conversation_id": room_id or conversation_id or payload.get("conversation_id"),  # as given
         "recipient": room_id or recipient,
         "attachments": attachment_ids,
     }
