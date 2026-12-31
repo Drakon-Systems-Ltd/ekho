@@ -1661,15 +1661,20 @@ const THREAD_REF_ID_MAX_BYTES = 2048; // of the id; keeps the reply line under 3
 /** None for a plain or empty id, one over the size limit, or one UTF-8 cannot carry (a lone surrogate). */
 export function threadRef(id: unknown): string | undefined {
   if (typeof id !== "string" || !id || isPlainConversationId(id)) return undefined;
+  return Buffer.byteLength(id, "utf8") > THREAD_REF_ID_MAX_BYTES ? undefined : encodeThreadRef(id);
+}
+
+/** The reference for an id of any length. The size limit is for reply lines only. */
+function encodeThreadRef(id: string): string | undefined {
   const bytes = Buffer.from(id, "utf8");
-  if (bytes.length > THREAD_REF_ID_MAX_BYTES || bytes.toString("utf8") !== id) return undefined;
+  if (bytes.toString("utf8") !== id) return undefined;
   return `${THREAD_REF_MARKER}${createHash("sha256").update(bytes).digest("hex").slice(0, 8)}.${bytes.toString("base64url")}`;
 }
 
-/** The id, when `value` is the exact string `threadRef` makes for one. */
+/** The id, when `value` is the exact reference of one that needs it. */
 function decodeThreadRef(value: string): string | undefined {
   const id = Buffer.from(value.slice(THREAD_REF_MARKER.length + 9), "base64url").toString("utf8");
-  return threadRef(id) === value ? id : undefined;
+  return id && !isPlainConversationId(id) && encodeThreadRef(id) === value ? id : undefined;
 }
 
 /** A reference, or possibly a damaged one: it starts like the marker, or it ends in the
@@ -1682,7 +1687,7 @@ function looksLikeThreadRef(value: string): boolean {
 
 /** How `ekho_inbox` shows an id: as it is, unless `ekho_send` would not take it back that way. */
 export const shownThreadId = (id: unknown): unknown =>
-  typeof id === "string" && looksLikeThreadRef(id) ? threadRef(id) ?? id : id;
+  typeof id === "string" && looksLikeThreadRef(id) ? encodeThreadRef(id) ?? id : id;
 
 /** The id behind a reference. A possibly damaged reference throws; any other value is a
  *  raw id, returned untouched. */

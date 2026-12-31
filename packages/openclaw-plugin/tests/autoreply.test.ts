@@ -2069,13 +2069,14 @@ describe("room row kept for deferred turns, plain ids on reply lines (#243 R1)",
   });
 
   // The Hermes suite holds the same list. Main took these raw; the inbox now shows a reference that send takes back.
-  it.each(["ekho-ref1.notes", "ekho-ref1", "ekho-ref.x", "ekho-ref1.8b410e2c.b3BzIGhhbmRvZmY", "x.8b410e2c.b3BzIGhhbmRvZmY"])(
+  it.each(["ekho-ref1.notes", "ekho-ref1", "ekho-ref.x", "ekho-ref1.8b410e2c.b3BzIGhhbmRvZmY", "x.8b410e2c.b3BzIGhhbmRvZmY", `ekho-ref1-${"a".repeat(2048)}`])(
     "a raw id that looks like a reference is shown as one everywhere, and round-trips: %s", (raw) => {
       const shown = inboxMessageView({ conversation_id: raw }, null, { operatorTrusted: false }).conversation_id as string;
       expect(shown).toMatch(/^ekho-ref1\.[0-9a-f]{8}\./);
       expect(shown).not.toBe(raw);
       expect(resolveThreadRef(shown)).toBe(raw);
-      expect(replyLines(build([raw]))).toEqual([expect.stringContaining(`conversation_id="${shown}"`)]);
+      // Over the size limit the reply line keeps its fixed text; the inbox reference still works.
+      expect(replyLines(build([raw]))).toEqual([expect.stringContaining(raw.length > 2048 ? NON_PLAIN_ID_REPLY_LINE : `conversation_id="${shown}"`)]);
     });
 
   it("a marked value that is not an exact reference is refused", () => {
@@ -2083,7 +2084,7 @@ describe("room row kept for deferred turns, plain ids on reply lines (#243 R1)",
     const bad = [
       "8b410e2c.b3BzIGhhbmRvZmY=", "8b410e2c.b3BzIGhhbmRvZmZ", "8b410e2c.b3Bz IGhhbmRvZmY", "8B410E2C.b3BzIGhhbmRvZmY", // padded, spare bits, junk, case
       "9cf5d64a.cSIKaWQgw6k/Pg", "63e6a777.cGxhaW4tMQ", "a8100ae6._w", "e3b0c442.", "é", // other alphabet, plain id, not UTF-8, empty
-      `3b9ad231.${"eiB6IHog".repeat(341)}eiB6IA` // right checksum, over the size limit
+      `3b9ad231.${"eiB6IHog".repeat(341)}eiB6IB` // a long one, last character changed
     ].map((rest) => `ekho-ref1.${rest}`);
     for (let i = "ekho-ref1.".length; i < ref.length; i++) // every shortened and every one-character-changed copy
       bad.push(ref.slice(0, i), ref.slice(0, i) + (ref[i] === "0" ? "1" : "0") + ref.slice(i + 1));

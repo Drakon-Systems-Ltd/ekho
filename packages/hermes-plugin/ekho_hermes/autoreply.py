@@ -1265,21 +1265,26 @@ def thread_ref(conv: Any) -> Optional[str]:
     """None for a plain or empty id, one over the size limit, or one UTF-8 cannot carry (a lone surrogate)."""
     if not isinstance(conv, str) or not conv or is_plain_conversation_id(conv):
         return None
+    return None if len(conv.encode("utf-8", "replace")) > THREAD_REF_ID_MAX_BYTES else _encode_thread_ref(conv)
+
+
+def _encode_thread_ref(conv: str) -> Optional[str]:
+    """The reference for an id of any length. The size limit is for reply lines only."""
     raw = conv.encode("utf-8", "replace")
-    if len(raw) > THREAD_REF_ID_MAX_BYTES or raw.decode("utf-8") != conv:
+    if raw.decode("utf-8") != conv:
         return None
     encoded = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
     return f"{THREAD_REF_MARKER}{hashlib.sha256(raw).hexdigest()[:8]}.{encoded}"
 
 
 def _decode_thread_ref(value: str) -> Optional[str]:
-    """The id, when ``value`` is the exact string ``thread_ref`` makes for one."""
+    """The id, when ``value`` is the exact reference of one that needs it."""
     body = value[len(THREAD_REF_MARKER) + 9:]
     try:
         conv = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4)).decode("utf-8")
     except ValueError:  # bad base64 or bad UTF-8
         return None
-    return conv if thread_ref(conv) == value else None
+    return conv if conv and not is_plain_conversation_id(conv) and _encode_thread_ref(conv) == value else None
 
 
 _THREAD_REF_START = re.compile(r"[ \t\r\n]*ekho-?ref(?![a-z])", re.ASCII | re.IGNORECASE)
@@ -1297,7 +1302,7 @@ def _looks_like_thread_ref(value: str) -> bool:
 
 def shown_thread_id(conv: Any) -> Any:
     """How ``ekho_inbox`` shows an id: as it is, unless ``ekho_send`` would not take it back that way."""
-    return (thread_ref(conv) or conv) if isinstance(conv, str) and _looks_like_thread_ref(conv) else conv
+    return (_encode_thread_ref(conv) or conv) if isinstance(conv, str) and _looks_like_thread_ref(conv) else conv
 
 
 def resolve_thread_ref(value: Any) -> Any:

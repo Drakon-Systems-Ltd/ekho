@@ -3668,12 +3668,13 @@ def test_r1_a_value_unlike_a_reference_is_a_raw_id_shown_as_it_is(raw):
 
 
 # The OpenClaw suite holds the same list. Main took these raw; the inbox now shows a reference that send takes back.
-@pytest.mark.parametrize("raw", ["ekho-ref1.notes", "ekho-ref1", "ekho-ref.x", "ekho-ref1.8b410e2c.b3BzIGhhbmRvZmY", "x.8b410e2c.b3BzIGhhbmRvZmY"])
+@pytest.mark.parametrize("raw", ["ekho-ref1.notes", "ekho-ref1", "ekho-ref.x", "ekho-ref1.8b410e2c.b3BzIGhhbmRvZmY", "x.8b410e2c.b3BzIGhhbmRvZmY", "ekho-ref1-" + "a" * 2048])
 def test_r1_a_raw_id_that_looks_like_a_reference_is_shown_as_one_and_round_trips(raw):
     shown = format_inbox([_r1_msg(raw)], operator_trusted=False)["messages"][0]["conversation_id"]
     assert shown.startswith("ekho-ref1.") and shown != raw and autoreply.resolve_thread_ref(shown) == raw
     (line,) = _r1_lines(build_prompt([_r1_msg(raw)], operator_trusted=False))
-    assert f'conversation_id="{shown}"' in line
+    # Over the size limit the reply line keeps its fixed text; the inbox reference still works.
+    assert (autoreply.NON_PLAIN_ID_REPLY_LINE if len(raw) > 2048 else f'conversation_id="{shown}"') in line
 
 
 def test_r1_a_marked_value_that_is_not_an_exact_reference_is_refused():
@@ -3681,7 +3682,7 @@ def test_r1_a_marked_value_that_is_not_an_exact_reference_is_refused():
     bad = ["ekho-ref1." + rest for rest in (
         "8b410e2c.b3BzIGhhbmRvZmY=", "8b410e2c.b3BzIGhhbmRvZmZ", "8b410e2c.b3Bz IGhhbmRvZmY", "8B410E2C.b3BzIGhhbmRvZmY",  # padded, spare bits, junk, case
         "9cf5d64a.cSIKaWQgw6k/Pg", "63e6a777.cGxhaW4tMQ", "a8100ae6._w", "e3b0c442.", "é",  # other alphabet, plain id, not UTF-8, empty
-        "3b9ad231." + "eiB6IHog" * 341 + "eiB6IA",  # right checksum, over the size limit
+        "3b9ad231." + "eiB6IHog" * 341 + "eiB6IB",  # a long one, last character changed
     )]
     for i in range(len("ekho-ref1."), len(ref)):  # every shortened and every one-character-changed copy
         bad += [ref[:i], ref[:i] + ("1" if ref[i] == "0" else "0") + ref[i + 1:]]
