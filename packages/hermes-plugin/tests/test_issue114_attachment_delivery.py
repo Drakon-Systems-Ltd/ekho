@@ -406,6 +406,6 @@ def test_cold_expired_spawn_failure_still_dead_letters(download_dir, tmp_path):
     assert client.seen_queued == [("att1", True, True)]
     assert "review" not in state.deferred_by_conversation
     assert client.acquires == [] and client.releases == []
-    records = [json.loads(line) for line in dl.read_text().splitlines()]
+    records = [json.loads(line) for line in dl.read_text().splitlines() if line]
     assert [r["message"]["message_id"] for r in records] == ["m114"]
     assert records[0]["reason"] == autoreply.DEFERRED_SPAWN_FAILED_REASON

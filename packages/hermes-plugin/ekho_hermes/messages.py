@@ -136,7 +136,7 @@ def build_send_input(
     actually supplies one: a missing field is honest, an invented one (a fresh
     uuid per send, a pid) would claim a different session sent every message.
     """
-    room = (room_id or "").strip()
+    room = room_id or ""  # the caller has trimmed it
     if room:
         recipient: Dict[str, Any] = {"kind": "group", "id": room}
     elif recipient_agent_id == "broadcast":
@@ -334,6 +334,8 @@ def inbox_message_view(
     """
     sender_kind = _message_get(message, "sender_kind")
     signature = signature_status_of(verdict, sender_kind)
+    from .autoreply import shown_thread_id  # autoreply imports this module
+
     envelope = inbox_trust_envelope(
         _message_get(message, "message_type"),
         sender_kind,
@@ -354,7 +356,7 @@ def inbox_message_view(
     base: Dict[str, Any] = {
         "type": _message_get(message, "message_type"),
         "body": _message_get(message, "body") or {},
-        "conversation_id": _message_get(message, "conversation_id"),
+        "conversation_id": shown_thread_id(_message_get(message, "conversation_id")),
         "sent_at": _message_get(message, "created_at"),
         "from_kind": envelope["from_kind"],
         "signature": signature_field,
