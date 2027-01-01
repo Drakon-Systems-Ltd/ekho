@@ -47,7 +47,9 @@ from ekho.identity import canonicalize
 from ekho.verify import VerificationResult
 
 from .attachments import download_inbox_attachments
+from .deferred_journal import _HELD, _LOCKED, NullJournal, _try_lock
 from .messages import iso_now
+from .poll_owner import LoopGuard
 from .verification import (
     make_snapshot_verifier,
     no_snapshot_verification,
@@ -503,6 +505,8 @@ class AutoReplyState:
     # conversation_id -> timestamps of peer progress-signal budget refreshes,
     # rolling-window capped so `complete` spam can't defeat the peer budget (#11).
     progress_refreshes_by_conversation: Dict[str, List[float]] = field(default_factory=dict)
+    # On-disk record of acked messages with no turn yet (#248); the loop sets it.
+    journal: Any = field(default_factory=NullJournal)
 
 
 def mark_nonce_seen(state: AutoReplyState, nonce: str) -> None:
@@ -641,7 +645,7 @@ def stash_deferred(
     conversation cap pushed out (``deferred_evicted_cap``). Both used to vanish
     without a turn, a log or a record — the per-conversation one silently, in
     the slice below."""
-    existing = state.deferred_by_conversation.pop(conversation_id, None) or {}
+    existing = state.deferred_by_conversation.get(conversation_id) or {}
     by_key: Dict[Tuple[Any, str], Dict[str, Any]] = {}
     for e in existing.get("entries", []) or ():
         by_key[held_key(e["message"])] = {
@@ -674,6 +678,9 @@ def stash_deferred(
     state.deferred_by_conversation[conversation_id] = build_stash(
         merged, existing.get("first_deferred_at", now), room or existing.get("room")
     )
+    # A merged stash is the newest in the FIFO order.
+    stashes = state.deferred_by_conversation
+    stashes[conversation_id] = stashes.pop(conversation_id)
     while len(state.deferred_by_conversation) > DEFERRED_CONVERSATION_CAP:
         victim = next(iter(state.deferred_by_conversation))
         victim_stash = state.deferred_by_conversation.pop(victim)
@@ -733,9 +740,9 @@ def take_expired_deferred(
 
 
 def clear_deferred(state: AutoReplyState, conversation_id: str) -> None:
-    """Drop a conversation's stash. Only ever called once the stash has actually
-    been DELIVERED — by the turn that carried it (see ``merge_covered_stashes``)
-    or by the retry path that spawned it."""
+    """Drop a conversation's stash: its dead letter is written, or could not be
+    and the journal keeps the messages. A stash whose turn has started is dropped
+    by ``journal.turn_started``."""
     state.deferred_by_conversation.pop(conversation_id, None)
 
 
@@ -753,7 +760,7 @@ def merge_covered_stashes(
     entirely) was enough to bin a peer message that was still waiting for it —
     and if that spawn failed the cleared stash was unrecoverable (#78). The
     held-back messages now ride along in the same turn, oldest first, deduped
-    by ``held_key``, and the stash is cleared only after the spawn returns.
+    by ``held_key``, and the stash is cleared only once the turn has started.
 
     Returns ``(messages, verifications, covered_conversation_ids, deferred)``.
     ``deferred`` is the prompt marker — the wait of the longest-held covered
@@ -1032,6 +1039,10 @@ def apply_peer_rate_gate(
 
 DEAD_LETTER_FILE = "dead-letter.jsonl"
 _DEAD_LETTER_MAX_BYTES = 5 * 1024 * 1024
+# How long a write waits for another process's write. It takes a moment there, so
+# only a process that was stopped in the middle of one gets near this.
+_DEAD_LETTER_LOCK_WAIT_S = 2.0
+_DEAD_LETTER_WRITES = 3
 
 
 def collect_verification_rejects(
@@ -1137,6 +1148,88 @@ def default_dead_letter_path() -> str:
     return os.path.join(DEFAULT_CONFIG_DIR, DEAD_LETTER_FILE)
 
 
+def _names(path: str, fd: int) -> bool:
+    try:
+        return os.path.samestat(os.fstat(fd), os.stat(path))
+    except FileNotFoundError:
+        return False
+
+
+def _is_gone(path: str, fd: int) -> bool:
+    """The open file has no name any more, so what was written to it is lost. Some file
+    systems may report no links for every file: then its two names decide."""
+    return os.fstat(fd).st_nlink == 0 and not (_names(path, fd) or _names(path + ".1", fd))
+
+
+def _is_full(path: str) -> bool:
+    try:
+        return os.path.getsize(path) > _DEAD_LETTER_MAX_BYTES
+    except OSError:
+        return False
+
+
+def _rotate(path: str) -> bool:
+    try:
+        os.replace(path, path + ".1")
+        return True
+    except OSError:
+        return False
+
+
+def _open_dead_letters(target: str) -> int:
+    """The file to append to, locked until it is closed, after its rotation when it
+    is over the size cap. Without the lock two processes can both find the file too
+    big, and the second one then replaces the full ``.1`` with a nearly empty file."""
+    deadline = time.monotonic() + _DEAD_LETTER_LOCK_WAIT_S
+    # It holds message bodies: owner-only when created here. The mode of a file that
+    # exists is its owner's choice.
+    flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+    may_rotate = True
+    looked = False
+    while True:
+        refused = None
+        try:
+            fd = os.open(target, flags, 0o600)
+        except PermissionError as exc:
+            # Made read-only by its owner. A full one can still make room for a new
+            # file, and reading is enough to lock it for that (not on NFS).
+            if not may_rotate or (looked and not _is_full(target)):
+                raise
+            looked, refused = True, exc
+            try:
+                # No wait here if it is a pipe: nobody may be writing to it.
+                fd = os.open(target, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+            except FileNotFoundError:
+                continue  # rotated just now, or the directory is read-only
+            except PermissionError:
+                may_rotate = False
+                if _is_full(target):
+                    _rotate(target)
+                continue
+        try:
+            lock = _try_lock(fd)
+            # Somebody writes to it, or has just rotated it away.
+            busy = lock == _HELD or (lock == _LOCKED and not _names(target, fd))
+            again = busy and time.monotonic() < deadline
+            full = may_rotate and not busy and os.fstat(fd).st_size > _DEAD_LETTER_MAX_BYTES
+            if refused and not again and not full:
+                may_rotate = False  # one more try to open it, then the error is raised
+                continue
+            if not again and not full:
+                # Still busy after the wait: a record without the lock is better than none.
+                opened, fd = fd, -1
+                return opened
+            if full and sys.platform != "win32":
+                may_rotate = _rotate(target)  # if not, too big is better than none
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        if again:
+            time.sleep(0.01)
+        elif sys.platform == "win32":  # it renames no file that is open
+            may_rotate = _rotate(target)
+
+
 def append_dead_letters(
     rejects: Sequence[tuple],
     path: Optional[str] = None,
@@ -1147,12 +1240,7 @@ def append_dead_letters(
     if not rejects:
         return
     target = path or default_dead_letter_path()
-    os.makedirs(os.path.dirname(target), exist_ok=True)
-    try:
-        if os.path.getsize(target) > _DEAD_LETTER_MAX_BYTES:
-            os.replace(target, target + ".1")
-    except OSError:
-        pass  # no existing file — nothing to rotate
+    os.makedirs(os.path.dirname(target), mode=0o700, exist_ok=True)
     stamp = now_iso or iso_now()
     lines = []
     for m, v in rejects:
@@ -1167,8 +1255,25 @@ def append_dead_letters(
                 }
             )
         )
-    with open(target, "a", encoding="utf-8") as fh:
-        fh.write("\n".join(lines) + "\n")
+    # A line break in front too, always: a write of another process that was cut
+    # off leaves a line without its end, and it can do so at any moment before
+    # this write. So looking first would not help. The price is an empty line.
+    data = ("\n" + "\n".join(lines) + "\n").encode("utf-8")
+    # One append in one write, so that records of two processes do not end up inside
+    # each other where there are no locks either.
+    for _ in range(_DEAD_LETTER_WRITES):
+        with open(_open_dead_letters(target), "ab", buffering=0) as fh:
+            written = fh.write(data)
+            if written != len(data):
+                raise OSError(f"only {written} of {len(data)} bytes were written")
+            # If this process stood still without the lock, others may have rotated
+            # twice since the open. Only a look after the write can tell.
+            if not _is_gone(target, fh.fileno()):
+                return
+    raise OSError(
+        "the record was NOT saved: the file was rotated away during each of "
+        f"{_DEAD_LETTER_WRITES} writes"
+    )
 
 
 def append_deferred_dead_letters(
@@ -1177,6 +1282,7 @@ def append_deferred_dead_letters(
     *,
     path: Optional[str] = None,
     log: Optional[logging.Logger] = None,
+    on_failure: Callable[[Sequence[Any], str], None] = lambda messages, reason: None,
 ) -> None:
     """Dead-letter a deferred stash that will never get its ordinary turn.
 
@@ -1193,6 +1299,7 @@ def append_deferred_dead_letters(
         (log or logger).warning(
             "[ekho-autoreply] deferred dead-letter write failed (%s): %s", reason, exc
         )
+        on_failure(messages, reason)
 
 
 # --- Prompt + command construction -----------------------------------------
@@ -1837,6 +1944,7 @@ def _default_spawn(
     env: Dict[str, str],
     *,
     proc_holder: Optional[Dict[str, Any]] = None,
+    on_started: Optional[Callable[[], None]] = None,
 ) -> None:
     """Run the one-shot turn to completion, killing it past the timeout. stdout
     (the agent's final text) is discarded — the agent replies via ekho_send;
@@ -1854,6 +1962,8 @@ def _default_spawn(
     )
     if proc_holder is not None:
         proc_holder["proc"] = proc
+    if on_started is not None:
+        on_started()
     try:
         _out, err = proc.communicate(timeout=TURN_TIMEOUT_S)
         if proc.returncode in (-9, -15):
@@ -2025,6 +2135,9 @@ def process_inbox_once(
         return {"polled": 0, "real": 0, "kept": 0, "spawned": 0, "acked": 0}
     if now is None:
         now = time.monotonic()
+    if spawn is None:
+        def spawn(cmd: List[str], env: Dict[str, str]) -> None:
+            _default_spawn(cmd, env, on_started=state.journal.turn_started)
 
     inbox = client.get_inbox()
     messages = list(getattr(inbox, "messages", []) or [])
@@ -2228,6 +2341,25 @@ def process_inbox_once(
             stash["attachments_prepared"] = True
         return stash["local_attachments"]
 
+    def _run_turn(carried: Sequence[str], *args: Any, **kwargs: Any) -> None:
+        """``trigger_turn`` for a turn that carries the stashes of ``carried``.
+        They stay in memory and on disk until the turn's process has started, and
+        leave both then (#248). Raises only when it never started: after the start
+        its messages have had their turn, whatever goes wrong with watching it."""
+        journal = state.journal
+        journal.covering(state.deferred_by_conversation, carried)
+        try:
+            trigger_turn(*args, **kwargs)
+        except Exception as exc:  # noqa: BLE001
+            if not journal.started:
+                raise
+            log.warning(
+                "[ekho-autoreply] a reply turn started, but its end could not be "
+                "observed: %s", exc,
+            )
+        # An injected spawn has no moment of its own: it returned, so it started.
+        journal.turn_started()
+
     def _retry_deferred_turn() -> int:
         """Deferred-retry: a conversation deferred to a floor holder is retried
         on later ticks — its messages were consumed + acked, so the stash is
@@ -2246,24 +2378,27 @@ def process_inbox_once(
             local_attachments = _prepared_stash_attachments(stash)
             try:
                 res = acquire(conv, FLOOR_TTL_SECONDS) or {}
+                granted = bool(res.get("granted"))
             except Exception as exc:  # noqa: BLE001 — keep the stash, retry later
                 log.debug("[ekho-autoreply] deferred-retry acquire failed for %s: %s", conv, exc)
                 continue
-            if not bool(res.get("granted")):
+            if not granted:
                 continue  # still held — keep waiting
-            clear_deferred(state, conv)
             log.info(
                 "[ekho-autoreply] deferred conversation %s floor is free — "
                 "running the held-back turn (%d msg(s))", conv, len(stash["messages"]),
             )
-            tail = res.get("conversation_tail")
-            base_hist = getattr(inbox, "conversation_history", None) or {}
-            hist = {**base_hist, **({conv: tail} if isinstance(tail, list) else {})}
-            used = state.peer_turns_by_conversation.get(conv, 0)
-            conv_budget = effective_conversation_budget(inbox, conv, eff_budget, peer_turn_budget)
             state.in_flight = True
             try:
-                trigger_turn(
+                tail = res.get("conversation_tail")
+                base_hist = getattr(inbox, "conversation_history", None) or {}
+                hist = {**base_hist, **({conv: tail} if isinstance(tail, list) else {})}
+                used = state.peer_turns_by_conversation.get(conv, 0)
+                conv_budget = effective_conversation_budget(
+                    inbox, conv, eff_budget, peer_turn_budget
+                )
+                _run_turn(
+                    [conv],
                     stash["messages"],
                     operator_trusted,
                     local_attachments=local_attachments,
@@ -2294,9 +2429,8 @@ def process_inbox_once(
                 )
                 spawned_retry = 1
             except Exception as exc:  # noqa: BLE001
-                # The stash is already out of the map and the messages were
-                # acked: a turn that never started must leave a record, not a
-                # gap (#78).
+                # The messages were acked: a turn that never started must leave
+                # a record, not a gap (#78).
                 log.warning(
                     "[ekho-autoreply] deferred-retry turn for %s failed to spawn "
                     "(%s) — dead-lettering %d msg(s)",
@@ -2309,7 +2443,9 @@ def process_inbox_once(
                     DEFERRED_RETRY_SPAWN_FAILED_REASON,
                     path=dead_letter_path,
                     log=log,
+                    on_failure=state.journal.keep,
                 )
+                clear_deferred(state, conv)
                 spawned_retry = 0
             finally:
                 state.in_flight = False
@@ -2332,13 +2468,10 @@ def process_inbox_once(
             return 0
         conv = expired[0]
         # Prepare (download) while the stash, its entries and stored verdicts
-        # are still queued; only then take it for delivery. Taking first meant
-        # a cold stash (no memo, e.g. rebuilt by a fresh-message merge) did its
-        # downloads after it had already left the deferred map (#114 r2).
-        local_attachments = _prepared_stash_attachments(
-            state.deferred_by_conversation[conv]
-        )
-        stash = state.deferred_by_conversation.pop(conv)
+        # are still queued (#114 r2). It stays queued until its turn has started
+        # or its dead letter is written (#248).
+        stash = state.deferred_by_conversation[conv]
+        local_attachments = _prepared_stash_attachments(stash)
         waited_s = max(0.0, now - stash["first_deferred_at"])
         log.warning(
             "[ekho-autoreply] deferred conversation %s exceeded retry window "
@@ -2347,11 +2480,14 @@ def process_inbox_once(
             waited_s,
             len(stash["messages"]),
         )
-        used = state.peer_turns_by_conversation.get(conv, 0)
-        conv_budget = effective_conversation_budget(inbox, conv, eff_budget, peer_turn_budget)
         state.in_flight = True
         try:
-            trigger_turn(
+            used = state.peer_turns_by_conversation.get(conv, 0)
+            conv_budget = effective_conversation_budget(
+                inbox, conv, eff_budget, peer_turn_budget
+            )
+            _run_turn(
+                [conv],
                 stash["messages"],
                 operator_trusted,
                 local_attachments=local_attachments,
@@ -2393,7 +2529,9 @@ def process_inbox_once(
                 DEFERRED_SPAWN_FAILED_REASON,
                 path=dead_letter_path,
                 log=log,
+                on_failure=state.journal.keep,
             )
+            clear_deferred(state, conv)
             return 0
         finally:
             state.in_flight = False
@@ -2513,6 +2651,7 @@ def process_inbox_once(
 
     # ACK BEFORE the turn — a slow/crashed turn can never cause a redelivery
     # that re-triggers us.
+    state.journal.hold(kept)
     acked = _ack()
 
     spawned = 0
@@ -2550,8 +2689,10 @@ def process_inbox_once(
                     len(drop.messages),
                 )
             append_deferred_dead_letters(
-                drop.messages, drop.reason, path=dead_letter_path, log=log
+                drop.messages, drop.reason, path=dead_letter_path, log=log,
+                on_failure=state.journal.keep,
             )
+    state.journal.hold(floored)
     # A conversation that gets a turn ABSORBS its stash: the held-back messages
     # are delivered BY this turn rather than cleared unread (#78).
     turn_messages, turn_verifications, covered_convs, cover_deferred = (
@@ -2565,12 +2706,13 @@ def process_inbox_once(
                 len(cover_deferred["held_message_ids"]),
                 len(covered_convs),
             )
-        base_hist = getattr(inbox, "conversation_history", None) or {}
-        fresh_hist = {**base_hist, **tails}
-        local_attachments = _predownload(turn_messages)
         state.in_flight = True
         try:
-            trigger_turn(
+            base_hist = getattr(inbox, "conversation_history", None) or {}
+            fresh_hist = {**base_hist, **tails}
+            local_attachments = _predownload(turn_messages)
+            _run_turn(
+                covered_convs,
                 turn_messages,
                 operator_trusted,
                 local_attachments=local_attachments,
@@ -2588,10 +2730,6 @@ def process_inbox_once(
                 snapshot_verifier=snapshot_verifier,
             )
             spawned = 1
-            # The stash left memory via a TURN — the only safe moment to clear
-            # it. Before the spawn, a failure here binned it for good.
-            for conv in covered_convs:
-                clear_deferred(state, conv)
         except Exception as exc:  # noqa: BLE001
             log.warning("[ekho-autoreply] turn trigger failed: %s", exc)
             if covered_convs:
@@ -2607,6 +2745,8 @@ def process_inbox_once(
                 )
         finally:
             state.in_flight = False
+            # Before a deferred turn may start in this same tick.
+            state.journal.settle_tick()
             for conv in to_release:
                 try:
                     client.release_floor(conv)
@@ -2651,7 +2791,8 @@ def start_autoreply(
     ``identity_unavailable`` (the refusal's reason text) starts the loop
     WITHHELD: an enrolled agent's identity file is missing or unusable, so no
     tick runs, nothing is read or acked and no inbound message wakes a turn,
-    whatever the relay attests. Each poll interval the loop calls
+    whatever the relay attests. Each poll interval in which this process owns
+    the inbox (``poll_owner``) the loop calls
     ``reload_identity`` (the never-mint loader); the first call that returns an
     identity resumes normal ticks with it. Nothing else resumes it. The
     withheld state is logged at error level on start and then once per
@@ -2676,7 +2817,7 @@ def start_autoreply(
         log.error(
             "[ekho-autoreply] auto-reply WITHHELD: identity unavailable, so no "
             "inbound message wakes a turn until the identity file is restored "
-            "(retrying every %.0fs): %s",
+            "(retrying every %.0fs when this process owns the inbox): %s",
             poll_interval_s,
             ident_holder["unavailable"],
         )
@@ -2708,22 +2849,30 @@ def start_autoreply(
     # thread instantly instead of waiting out the turn timeout.
     proc_holder: Dict[str, Any] = {"proc": None}
 
-    if spawn is None:
-        def effective_spawn(cmd: List[str], env: Dict[str, str]) -> None:
-            _default_spawn(cmd, env, proc_holder=proc_holder)
-    else:
-        effective_spawn = spawn
+    guard = LoopGuard(client, state, log)
+
+    def effective_spawn(cmd: List[str], env: Dict[str, str]) -> None:
+        if spawn is None:
+            _default_spawn(
+                cmd, env, proc_holder=proc_holder, on_started=guard.turn_started
+            )
+        else:
+            spawn(cmd, env)  # started when it returns: _run_turn
 
     def _loop() -> None:
         while not stop_event.is_set():
             stop_event.wait(poll_interval_s)
             if stop_event.is_set():
                 break
+            # #248: only the process that owns the inbox may read (and ack) it.
+            tick_client = guard.before_tick()
+            if tick_client is None:
+                continue
             if ident_holder["unavailable"]:
                 _try_recover()
             try:
                 process_inbox_once(
-                    client,
+                    tick_client,
                     self_agent_id,
                     state,
                     spawn=effective_spawn,
@@ -2737,6 +2886,8 @@ def start_autoreply(
                 )
             except Exception as exc:  # noqa: BLE001 — a relay blip must not kill the loop
                 log.debug("[ekho-autoreply] tick failed: %s", exc)
+            guard.after_tick()
+        guard.close()
 
     thread = threading.Thread(target=_loop, name="ekho-autoreply", daemon=True)
     thread.start()
@@ -2748,7 +2899,7 @@ def start_autoreply(
     except (OSError, UnicodeError):
         _bundle_note = ""
     log.info(
-        "[ekho-autoreply] %s for inbound (poll %.0fs) as %s "
+        "[ekho-autoreply] %s for inbound (poll %.0fs, when this process owns the inbox) as %s "
         "(peer_delegation=%s, local_turn_limit=%s)%s",
         "WITHHELD, not listening" if ident_holder["unavailable"] else "listening",
         poll_interval_s,

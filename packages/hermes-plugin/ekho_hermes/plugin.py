@@ -25,6 +25,7 @@ from .config import EkhoConfig
 from .connection import ensure_connected, start_autoreply_once
 from .credentials import load_or_create_identity
 from .messages import build_send_input, format_inbox
+from .poll_owner import inbox_note, set_host_context
 from .verification import build_signed_send_fields
 
 logger = logging.getLogger("ekho_hermes.plugin")
@@ -382,6 +383,10 @@ def _handle_ekho_inbox(args: dict, **_kw) -> str:
         peer_turns_used=cached.get("peer_turns_used"),
         conversation_budgets=cached.get("conversation_budgets"),
     )
+    # #248: only one process reads the inbox; elsewhere this list is empty or old.
+    note = inbox_note(has_messages=bool(messages))
+    if note:
+        result["note"] = note
     return _tool_result(result)
 
 
@@ -443,6 +448,7 @@ def register(ctx) -> None:
     # without waiting for a tool call. Non-fatal — the tools reconnect lazily on
     # first use. A spawned one-shot reply turn carries EKHO_AUTOREPLY_DISABLE=1,
     # so start_autoreply_once is a no-op there (the loop-breaker).
+    set_host_context(ctx)
     try:
         conn = ensure_connected(config)
     except Exception as exc:  # noqa: BLE001

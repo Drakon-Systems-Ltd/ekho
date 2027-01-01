@@ -1507,7 +1507,7 @@ def test_expired_deferred_stash_is_warned_and_delivered_late(tmp_path, caplog):
         )
     assert summary2["spawned"] == 0
     assert "proj-1" not in state2.deferred_by_conversation
-    records = [json.loads(line) for line in dl.read_text().splitlines()]
+    records = [json.loads(line) for line in dl.read_text().splitlines() if line]
     assert [r["message"]["message_id"] for r in records] == ["p0", "p1"]
     for r in records:
         assert r["reason"] == autoreply.DEFERRED_SPAWN_FAILED_REASON
@@ -1766,7 +1766,7 @@ def test_tick_overrun_spawn_failure_is_dead_lettered(tmp_path, caplog):
         )
     assert summary["spawned"] == 0
     assert "proj-1" not in state.deferred_by_conversation
-    records = [json.loads(line) for line in dl.read_text().splitlines()]
+    records = [json.loads(line) for line in dl.read_text().splitlines() if line]
     assert [r["reason"] for r in records] == [autoreply.DEFERRED_SPAWN_FAILED_REASON]
     assert records[0]["kind"] == "deferred"
     assert records[0]["message"]["message_id"] == "p0"
@@ -1791,7 +1791,7 @@ def test_tick_retry_spawn_failure_is_dead_lettered(tmp_path):
     )
     assert summary["spawned"] == 0
     assert "proj-1" not in state.deferred_by_conversation
-    records = [json.loads(line) for line in dl.read_text().splitlines()]
+    records = [json.loads(line) for line in dl.read_text().splitlines() if line]
     assert [r["reason"] for r in records] == [
         autoreply.DEFERRED_RETRY_SPAWN_FAILED_REASON
     ]
@@ -1853,7 +1853,7 @@ def test_tick_cap_eviction_dead_letters_and_warns(tmp_path, caplog):
         )
     assert "c0" not in state.deferred_by_conversation
     assert "c-new" in state.deferred_by_conversation
-    records = [json.loads(line) for line in dl.read_text().splitlines()]
+    records = [json.loads(line) for line in dl.read_text().splitlines() if line]
     assert [r["reason"] for r in records] == [autoreply.DEFERRED_EVICTED_REASON]
     assert records[0]["kind"] == "deferred"
     assert records[0]["message"]["message_id"] == "p0"
@@ -1881,7 +1881,7 @@ def test_tick_per_conversation_overflow_dead_letters_and_warns(tmp_path, caplog)
     assert summary["spawned"] == 0
     stash = state.deferred_by_conversation["proj-1"]
     assert [m.message_id for m in stash["messages"]] == [f"p{i}" for i in range(1, cap + 1)]
-    records = [json.loads(line) for line in dl.read_text().splitlines()]
+    records = [json.loads(line) for line in dl.read_text().splitlines() if line]
     assert [r["reason"] for r in records] == [autoreply.DEFERRED_OVERFLOW_REASON]
     assert records[0]["kind"] == "deferred"
     assert records[0]["message"]["message_id"] == "p0"  # the oldest falls out
@@ -2170,7 +2170,7 @@ def test_tick_require_mode_dead_letters_and_does_not_wake_unsigned_peer(tmp_path
     )
     assert spawned == []
     assert summary["real"] == 0
-    records = [json.loads(line) for line in dl.read_text().splitlines()]
+    records = [json.loads(line) for line in dl.read_text().splitlines() if line]
     assert len(records) == 1
     assert records[0]["reason"] == "unsigned-require-signed"
     assert records[0]["message"]["message_id"] == "pm"
@@ -2210,7 +2210,7 @@ def test_tick_require_mode_dead_letters_with_no_identity(tmp_path):
     )
     assert spawned == []
     assert summary["real"] == 0
-    records = [json.loads(line) for line in dl.read_text().splitlines()]
+    records = [json.loads(line) for line in dl.read_text().splitlines() if line]
     assert len(records) == 1
     assert records[0]["reason"] == "unsigned-require-signed"
     assert records[0]["message"]["message_id"] == "pm"
