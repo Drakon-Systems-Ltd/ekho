@@ -1192,12 +1192,13 @@ def _open_dead_letters(target: str) -> int:
             fd = os.open(target, flags, 0o600)
         except PermissionError as exc:
             # Made read-only by its owner. A full one can still make room for a new
-            # file, and reading is enough to lock it for that.
+            # file, and reading is enough to lock it for that (not on NFS).
             if not may_rotate or (looked and not _is_full(target)):
                 raise
             looked, refused = True, exc
             try:
-                fd = os.open(target, os.O_RDONLY)
+                # No wait here if it is a pipe: nobody may be writing to it.
+                fd = os.open(target, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
             except FileNotFoundError:
                 continue  # rotated just now, or the directory is read-only
             except PermissionError:

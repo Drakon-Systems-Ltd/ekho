@@ -1015,6 +1015,35 @@ def test_a_full_read_only_file_that_cannot_be_moved_fails_the_write(
     assert scene.files() == []
 
 
+@stopped_by_read_only
+def test_a_read_only_pipe_without_a_writer_does_not_stop_the_process(small):
+    """To open a pipe for reading waits until somebody writes to it. The limit is the
+    test's own, so a write that waits fails here and does not block the run."""
+    os.mkfifo(small.path, 0o400)
+    ended = []
+
+    def write():
+        try:
+            autoreply.append_dead_letters(
+                [(message("a"), types.SimpleNamespace(reason="why"))], path=str(small.path)
+            )
+            ended.append(None)
+        except Exception as exc:  # noqa: BLE001 - compared below
+            ended.append(type(exc))
+
+    writer = threading.Thread(target=write, daemon=True)
+    writer.start()
+    writer.join(40)
+    waits = writer.is_alive()
+    if waits:  # let it go: now the pipe has a writer and a reader
+        small.path.chmod(0o600)
+        pipe = os.open(small.path, os.O_RDWR)
+        writer.join(40)
+        os.close(pipe)
+    assert not waits, "the write waits for a writer of the pipe"
+    assert ended == [PermissionError]
+
+
 @pytest.mark.parametrize("why", ["no locks", "cannot be renamed"])
 def test_a_record_is_written_without_locks_or_rotation_too(small, monkeypatch, why):
     small.write("a")
