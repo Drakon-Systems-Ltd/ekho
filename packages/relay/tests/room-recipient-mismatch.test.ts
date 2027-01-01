@@ -88,6 +88,20 @@ describe("room fan-out vs signed recipient (#12)", () => {
     expect(rows.map((r) => r.recipient_agent_id)).toEqual([b.agent_id]);
   });
 
+  it("an operator send under a room id with an agent recipient is a real room delivery (#243 R1)", async () => {
+    const relay = await createTestRelay();
+    const ids: string[] = []; // delivery fans out to all of them: never a private message framed as a room
+    for (const name of ["A", "B", "C"]) ids.push((await relay.enrollAgent(name)).agent_id);
+    const room = await roomWith(relay, ids);
+    const res = relay.db.createOperatorMessage({
+      fleetId: relay.fleetId, operatorId: relay.operatorId, recipientId: ids[1], conversationId: room.id, text: "hi"
+    });
+    const rows = relay.db.db
+      .prepare("SELECT recipient_agent_id FROM message_deliveries WHERE message_id = ?")
+      .all(res.messageId) as Array<{ recipient_agent_id: string }>;
+    expect(rows.map((r) => r.recipient_agent_id).sort()).toEqual(ids.sort());
+  });
+
   it("rejects a NON-member's agent-addressed send under a room id too", async () => {
     // Membership is not the point. Delivering this 1:1 would still write the row
     // under the room's conversation_id, and the room's history is selected on
