@@ -348,6 +348,23 @@ returns. The reason is `deferred_loop_stopped` for a message held for the floor
 and `inflight_loop_stopped` for one caught between its ack and its turn. This
 has not changed.
 
+The same file also records messages whose turn started but ended non-zero, on a
+signal or at the turn timeout: `turn_outcome_unknown:exit_<code>`,
+`turn_outcome_unknown:signal_<name>` or `turn_outcome_unknown:timeout`. OpenClaw
+also exits 1 after some turns that ran, so the record means "check this", not
+"this was lost". The plugin does not run the turn again, because that could
+repeat its side effects, and it does not tell the sender. The gateway log has the
+message ids (25 at most, then `+N more`), the duration and what the plugin
+recognised in the child's stderr: labels for known OpenClaw failures, and error
+classes and codes from a fixed list. Anything else is logged as `unrecognised
+(N bytes)`. At most 16 turns' stderr pipes are open at once in one gateway
+process. Each counts from the start of its turn until the pipe closes, which
+something the turn left running can delay. A turn started at that limit runs
+without stderr capture, and if it ends badly the log says `not captured`. The
+child's own text is never copied, because it may repeat a message or a
+credential. Treat a label as a hint: a child that prints a
+message back can set off a label that the message happens to contain.
+
 Changing the plugin config, even removing a single key, makes OpenClaw replace
 the whole plugin with a new copy in the same gateway process. That is how
 OpenClaw handles it (see the comments at `src/index.ts` about `gateway_stop` and

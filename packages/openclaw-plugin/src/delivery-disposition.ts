@@ -16,7 +16,9 @@ const WITHHELD_PREFIX = "reload_withheld:"; // RELOAD_WITHHELD_PREFIX
 /**
  * The coarse reason for an internal dead-letter reason, or null when nothing
  * should be reported: a stop (a successor may still serve it), a re-admission,
- * a duplicate, or anything not recognised. Never throws.
+ * a duplicate, a turn whose outcome is unknown (`turn_outcome_unknown:<why>`,
+ * #247: it may well have run, so "dead-lettered" would be a false statement, and
+ * relays accept only their own closed list), or anything not recognised. Never throws.
  */
 export function coarseDeadLetterReason(internal: unknown): DeadLetterReason | null {
   if (typeof internal !== "string" || internal === "") return null;

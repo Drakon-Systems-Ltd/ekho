@@ -21,6 +21,7 @@ import {
 import type { VerifyResult } from "./verify.js";
 import type { DeadLetterRecord } from "./dead-letter.js";
 import { coarseDeadLetterReason } from "./delivery-disposition.js";
+import { countStderr, describeStderr, mayCaptureStderr, STDERR_PIPE_CAP, StderrTail } from "./child-stderr.js";
 import type { DeadLetterReason } from "@drakon-systems/ekho-sdk";
 import type { ReloadHandoffDropped, ReloadHandoffEntry } from "./runtime-registry.js";
 
@@ -289,6 +290,14 @@ export const RELOAD_WITHHELD_PREFIX = "reload_withheld:";
 // served that exact message (a turn or the stash took it):
 // `reload_duplicate:already_served`. Not lost.
 export const RELOAD_DUPLICATE_PREFIX = "reload_duplicate:";
+// #247: the turn's child ended non-zero, on a signal or at the turn timeout.
+// None of the signals read here (exit code, signal, stderr) says whether the
+// agent handled these messages: `turn_outcome_unknown:<exit_N|signal_NAME|timeout>`.
+// Many such turns did run, so this is a trace to check, never a reason to run
+// the turn again.
+export const TURN_OUTCOME_UNKNOWN_PREFIX = "turn_outcome_unknown:";
+// How long an ended child's stderr may take to drain before it is logged as is.
+const STDERR_DRAIN_MS = 250;
 // How long a stop() waits for an in-flight tick to settle. Under OpenClaw's
 // 5 s budget for an unload hook, so the host never cuts the wait short.
 // stop() also cancels the tick's inbox poll (#164), so a tick parked on a slow
@@ -2315,7 +2324,10 @@ async function triggerTurn(
   peerTurnBudget?: number,
   peerBudgetRemaining?: Record<string, number>,
   deferredCtx?: DeferredTurnContext,
-  snapshotVerifier?: SnapshotVerifier, turnEnv?: AutoReplyState["turn"]
+  snapshotVerifier?: SnapshotVerifier, turnEnv?: AutoReplyState["turn"],
+  // #247: told once when the child ran but did not end cleanly. Does not change
+  // the result: `true` still means "a child started", so nobody retries it.
+  onUnknownOutcome?: (messages: InboxMessage[], reason: string) => void
 ): Promise<boolean> {
   const prompt = buildPrompt(
     messages,
@@ -2327,14 +2339,22 @@ async function triggerTurn(
     deferredCtx,
     snapshotVerifier
   );
+  // A host logger that throws must neither lose the messages nor, from a timer or
+  // child event, leave the turn unsettled (#247).
+  const say = (level: "info" | "warn", msg: string): void => logQuietly(log, level, msg);
   const node = process.execPath;
   const entry = process.argv[1]; // the openclaw entry the gateway is running from
   if (!entry) {
-    log?.warn?.("[ekho-autoreply] could not resolve the gateway entry; message consumed without reply");
+    say("warn", "[ekho-autoreply] could not resolve the gateway entry; message consumed without reply");
     return false;
   }
   const agentId = resolveOpenclawAgentId(api);
-  log?.info?.(`[ekho-autoreply] waking agent '${agentId}' to handle ${messages.length} message(s)`);
+  const messageIds = boundedChildMessageIds(messages.map((m) => m.message_id));
+  const unlisted = new Set(messages.map((m) => m.message_id)).size - messageIds.length;
+  const idList =
+    `[${messageIds.map((id) => inlineSafe(id, CHILD_MESSAGE_ID_MAX_LENGTH)).join(", ")}` +
+    `${unlisted > 0 ? ` +${unlisted} more` : ""}]`;
+  say("info", `[ekho-autoreply] waking agent '${agentId}' to handle ${messages.length} message(s) ${idList}`);
 
   // Whether a child process actually started. The caller of a deferred/overrun
   // turn dead-letters the stash when it did not (#78) — the messages were acked,
@@ -2349,42 +2369,96 @@ async function triggerTurn(
       }
     };
     const noteOnce = createTurnOutcomeReporter();
+    const startedAt = performance.now();
+    const stderr = new StderrTail();
+    const captured = mayCaptureStderr();
+    let unknownNoted = false;
+    const noteUnknown = (why: string) => {
+      if (unknownNoted) return; // a timed-out child also exits
+      unknownNoted = true;
+      onUnknownOutcome?.(messages, `${TURN_OUTCOME_UNKNOWN_PREFIX}${why}`);
+    };
+    const warnUnclean = (what: string) => {
+      const said = stderr.released
+        ? "reported above"
+        : captured
+          ? describeStderr(stderr)
+          : `not captured (${STDERR_PIPE_CAP} turns' stderr pipes were already open)`;
+      stderr.release();
+      say(
+        "warn",
+        `[ekho-autoreply] ${what} after ${Math.round(performance.now() - startedAt)}ms; not retried, because the turn ` +
+          `may have run. Messages ${idList}; stderr: ${said}`
+      );
+    };
     try {
       const child = spawn(node, [entry, "agent", "--agent", agentId, "-m", prompt], {
-        stdio: "ignore",
+        stdio: ["ignore", "ignore", captured ? "pipe" : "ignore"],
         env: {
           ...process.env,
           ...turnEnv,
           EKHO_AUTOREPLY_DISABLE: "1",
           // The child has no copy of the parent inbox ring. These IDs are only
           // hints: the relay still requires its own delivered recipient row.
-          [CHILD_MESSAGE_IDS_ENV]: JSON.stringify(boundedChildMessageIds(messages.map((m) => m.message_id)))
+          [CHILD_MESSAGE_IDS_ENV]: JSON.stringify(messageIds)
         }
       });
+      countStderr(child.stderr); // before anything can await: see mayCaptureStderr
+      // Read for as long as anything holds the pipe, so a noisy child, or
+      // something it left running, never blocks on a full one. Never destroyed
+      // (that would break their writes) and never what keeps this process up.
+      // Once the ending is reported the tail is released and the rest discarded.
+      child.stderr?.on("data", (chunk: Buffer) => stderr.push(chunk));
+      child.stderr?.on("error", () => { /* the exit code still tells us it ended */ });
+      (child.stderr as unknown as { unref?: () => void } | null)?.unref?.();
       const timer = setTimeout(() => {
         try { child.kill("SIGTERM"); } catch { /* already gone */ }
-        log?.warn?.(`[ekho-autoreply] turn timed out after ${TURN_TIMEOUT_SECONDS}s`);
         noteOnce("error", "timeout");
+        noteUnknown("timeout");
+        warnUnclean(`turn timed out (limit ${TURN_TIMEOUT_SECONDS}s)`);
         done();
       }, TURN_TIMEOUT_SECONDS * 1000);
-      child.on("exit", (code) => {
+      child.on("exit", (code, signal) => {
         clearTimeout(timer);
-        if (code === 0) noteOnce("completed");
-        else noteOnce("error", `exit_${code ?? "signal"}`);
-        log?.info?.(`[ekho-autoreply] turn finished (exit ${code ?? "?"})`);
-        done();
+        if (code === 0) {
+          noteOnce("completed");
+          stderr.release();
+          say("info", `[ekho-autoreply] turn finished (exit 0) after ${Math.round(performance.now() - startedAt)}ms`);
+          done();
+          return;
+        }
+        noteOnce("error", `exit_${code ?? "signal"}`);
+        // On the record first: the log line below waits for the last of stderr.
+        noteUnknown(code === null ? `signal_${signal ?? "unknown"}` : `exit_${code}`);
+        let reported = false;
+        const report = () => {
+          if (reported) return;
+          reported = true;
+          clearTimeout(drain);
+          warnUnclean(`turn finished (exit ${code ?? signal ?? "?"})`);
+          done();
+        };
+        const drain = setTimeout(report, child.stderr && !stderr.released ? STDERR_DRAIN_MS : 0);
+        child.on("close", report);
       });
       child.on("error", (err) => {
+        if (child.pid !== undefined) {
+          // Not a spawn failure: the child started, and an error since then (a
+          // kill that was refused, say) does not undo that. Its exit or the turn
+          // timeout still ends the turn.
+          say("warn", `[ekho-autoreply] turn process error after it started: ${describeError(err)}`);
+          return;
+        }
         clearTimeout(timer);
         started = false;
         noteOnce("error", "spawn_error");
-        log?.warn?.(`[ekho-autoreply] turn failed to start: ${describeError(err)}`);
+        say("warn", `[ekho-autoreply] turn failed to start: ${describeError(err)}`);
         done();
       });
     } catch (err) {
       started = false;
       noteOnce("error", "spawn_error");
-      log?.warn?.(`[ekho-autoreply] turn spawn threw: ${describeError(err)}`);
+      say("warn", `[ekho-autoreply] turn spawn threw: ${describeError(err)}`);
       done();
     }
   });
@@ -2472,13 +2546,7 @@ export function startAutoReply(opts: {
 
   // Logging on the stop path. stop() promises to secure acked work and never
   // reject; a host logger that throws must not break either promise.
-  const quietly = (level: "info" | "warn", msg: string): void => {
-    try {
-      log?.[level]?.(msg);
-    } catch {
-      /* the record matters, not the log line */
-    }
-  };
+  const quietly = (level: "info" | "warn", msg: string): void => logQuietly(log, level, msg);
 
   // This loop's connection identity: the reload hand-off's ownership key. ""
   // (no context wired) disables the hand-off — the registry refuses it.
@@ -2595,21 +2663,24 @@ export function startAutoReply(opts: {
 
   // A stash that will never get its ordinary turn is acked work: it leaves a
   // dead-letter record, never a silent gap (#78).
-  const deadLetterDeferred = (messages: InboxMessage[], reason: string): void => {
+  const deadLetterDeferred = (messages: InboxMessage[], reason: string, kind = "deferred"): void => {
     if (messages.length === 0 || !opts.onDeadLetter) return;
     const at = new Date().toISOString();
     let written: unknown;
     try {
       written = opts.onDeadLetter(
-        messages.map((m) => ({ rejected_at: at, reason, kind: "deferred", key_id: null, message: m }))
+        messages.map((m) => ({ rejected_at: at, reason, kind, key_id: null, message: m }))
       );
     } catch (err) {
-      quietly("warn", `[ekho-autoreply] deferred dead-letter sink failed (${reason}): ${describeError(err)}`);
+      quietly("warn", `[ekho-autoreply] ${kind} dead-letter sink failed (${reason}): ${describeError(err)}`);
       return; // no record was written: no disposition (#111 S2b-1)
     }
     if (written !== true) return; // the sink did not confirm the record
     for (const m of messages) noteDisposition(m, reason);
   };
+
+  // #247: acked messages whose turn ended with no proof either way.
+  const recordUnknownOutcome = (messages: InboxMessage[], reason: string): void => deadLetterDeferred(messages, reason, "turn");
 
   // Tick-level re-entrancy guard (#78 r2). `inFlight` only covers a running
   // TURN, and the tick awaits long before it starts one — the inbox poll, the
@@ -3286,7 +3357,7 @@ export function startAutoReply(opts: {
         // #16: tell the turn it is late, and how late. Without this it answers a
         // long-stale message as if it were the thread head.
         deferred,
-        snapshotVerifier, state.turn
+        snapshotVerifier, state.turn, recordUnknownOutcome
       );
     };
     const serviceDeferred = () =>
@@ -3447,7 +3518,7 @@ export function startAutoReply(opts: {
           eff.peerTurnBudget,
           peerBudgetRemaining,
           cover.deferred,
-          snapshotVerifier, state.turn
+          snapshotVerifier, state.turn, recordUnknownOutcome
         );
       } catch (err) {
         log?.warn?.(`[ekho-autoreply] turn trigger threw: ${describeError(err)}`);
@@ -3600,6 +3671,15 @@ export function startAutoReply(opts: {
     }
     return stopping;
   };
+}
+
+/** Log a line; a host logger that throws is ignored. */
+function logQuietly(log: Logger | undefined, level: "info" | "warn", msg: string): void {
+  try {
+    log?.[level]?.(msg);
+  } catch {
+    /* what the caller does next matters, not the log line */
+  }
 }
 
 /** Error text for a log line that can never throw: a thrown value with no
