@@ -3609,7 +3609,7 @@ def _r1_lines(prompt):
 @pytest.mark.parametrize("conv, rooms, floor_free, later, shown, absent", [
     ("room_42", [_R1_ROOM], True, 5.0, 'room_id="room_42"', "recipient_agent_id"),
     ("conv_7", [], True, 5.0, 'recipient_agent_id="agent_jarvis"', "room_id="),
-    ("room_" + "0a" * 16, [], True, 5.0, 'room_id="room_0a0a', "recipient_agent_id"),
+    ("room_" + "0a" * 16, [], True, 5.0, 'reply into this room with ekho_send using room_id="room_0a0a', " conversation_id="),
     ("room_42", [_R1_ROOM], False, DEFERRED_RETRY_TTL_S + 30.0, 'room_id="room_42"', "recipient_agent_id"),
 ])
 def test_r1_deferred_message_on_empty_inbox_tick_keeps_its_line(conv, rooms, floor_free, later, shown, absent):
@@ -3630,7 +3630,11 @@ def test_room_missing_from_the_list_is_framed_with_room_id_and_other_ids_stay_di
     room = "room_" + "0a" * 16
     p = build_prompt([_r1_msg(room), _r1_msg("room_planning")], operator_trusted=False, rooms=[])
     in_room, direct = _r1_lines(p)
-    assert f'using room_id="{room}"' in in_room and "recipient_agent_id" not in in_room
+    # The list also leaves out a deleted room, so the line says what to do if it is gone.
+    assert in_room.endswith(
+        f'— reply into this room with ekho_send using room_id="{room}" (your reply goes to every member)'
+        '; only if that fails with "room not found", the room is gone: use recipient_agent_id="agent_jarvis" and no conversation_id:'
+    )
     assert "Room display label (" not in p
     assert 'recipient_agent_id="agent_jarvis", conversation_id="room_planning"' in direct
 

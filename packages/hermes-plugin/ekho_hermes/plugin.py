@@ -214,7 +214,7 @@ def _handle_ekho_send(args: dict, **kw) -> str:
     # reaches every member (#243).
     if not room_id and is_room_conversation_id(conversation_id):
         return _tool_error(
-            f'conversation_id "{conversation_id}" is a room: use room_id="{conversation_id}" '
+            f'conversation_id "{conversation_id}" is a room id: use room_id="{conversation_id}" '
             "to post to every member, or omit conversation_id to message one agent (nothing was sent)"
         )
     if not recipient and not room_id:

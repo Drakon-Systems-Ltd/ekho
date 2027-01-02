@@ -160,7 +160,7 @@ async function executeEkhoSend(
   // The relay refuses a peer or broadcast recipient under a room id. Refused here, not turned into
   // a room post: the caller named one agent, and a room post reaches every member (#243).
   if (!roomId && isRoomConversationId(conversation_id)) {
-    throw new Error(`conversation_id "${conversation_id}" is a room: use room_id="${conversation_id}" to post to every member, or omit conversation_id to message one agent (nothing was sent)`);
+    throw new Error(`conversation_id "${conversation_id}" is a room id: use room_id="${conversation_id}" to post to every member, or omit conversation_id to message one agent (nothing was sent)`);
   }
   if (!roomId && !recipient_agent_id) {
     throw new Error("provide recipient_agent_id (an agent id or 'broadcast') or room_id");

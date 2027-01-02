@@ -1831,9 +1831,14 @@ def build_prompt(
         ref = thread_ref(conv)
         shown_id, note = (ref, THREAD_REF_NOTE) if ref else (conv, "")
         if conv in room_labels or is_room_conversation_id(conv):
+            # No row can also mean the room was deleted while this message waited.
+            gone_note = "" if conv in room_labels else (
+                '; only if that fails with "room not found", the room is gone: use '
+                f'recipient_agent_id="{getattr(m, "sender_agent_id", "")}" and no conversation_id'
+            )
             reply_via = (
                 f'reply into this room with ekho_send using '
-                f'room_id="{shown_id}" (your reply goes to every member){note}'
+                f'room_id="{shown_id}" (your reply goes to every member){gone_note}{note}'
             )
             if room_labels.get(conv):
                 label_line = (

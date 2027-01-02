@@ -1508,7 +1508,7 @@ describe("reload hand-off of held work (#111)", () => {
 
   // The hand-off carries the message, not the poll's room list, so the id alone has to frame it (#243).
   it.each([
-    ["a room", `room_${"0a".repeat(16)}`, `room_id="room_${"0a".repeat(16)}"`, "recipient_agent_id="],
+    ["a room", `room_${"0a".repeat(16)}`, `reply into this room with ekho_send using room_id="room_${"0a".repeat(16)}"`, " conversation_id="],
     ["a direct thread", "room_planning", 'recipient_agent_id="peer", conversation_id="room_planning"', "room_id="]
   ])("%s keeps its reply line after the hand-off", async (_kind, conv, shown, absent) => {
     relay.floorFree = () => false;

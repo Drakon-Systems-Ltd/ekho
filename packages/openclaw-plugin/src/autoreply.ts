@@ -2035,12 +2035,16 @@ export function buildPrompt(
     // chosen by whoever opened the room, so it never goes into the instruction:
     // it is shown on its own indented line, inside the per-turn fence.
     const isRoom = roomLabels.has(m.conversation_id) || isRoomConversationId(m.conversation_id);
+    // No row can also mean the room was deleted while this message waited.
+    const goneNote = roomLabels.has(m.conversation_id)
+      ? ""
+      : `; only if that fails with "room not found", the room is gone: use recipient_agent_id="${m.sender_agent_id}" and no conversation_id`;
     // Only a plain id is written there; any other is named by its reference.
     const ref = threadRef(m.conversation_id);
     const replyVia = !ref && !isPlainConversationId(m.conversation_id)
       ? NON_PLAIN_ID_REPLY_LINE
       : (isRoom
-        ? `reply into this room with ekho_send using room_id="${ref ?? m.conversation_id}" (your reply goes to every member)`
+        ? `reply into this room with ekho_send using room_id="${ref ?? m.conversation_id}" (your reply goes to every member)${goneNote}`
         : `reply with ekho_send using recipient_agent_id="${m.sender_agent_id}", conversation_id="${ref ?? m.conversation_id}"`) + (ref ? THREAD_REF_NOTE : "");
     const label = isRoom ? roomLabels.get(m.conversation_id) : "";
     const labelLine = label

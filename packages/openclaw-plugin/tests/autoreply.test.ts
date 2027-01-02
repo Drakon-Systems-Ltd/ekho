@@ -2028,8 +2028,8 @@ describe("room row kept for deferred turns, plain ids on reply lines (#243 R1)",
     const room = `room_${"0a".repeat(16)}`;
     const p = build([room, "room_planning"]);
     const [inRoom, direct] = replyLines(p);
-    expect(inRoom).toContain(`using room_id="${room}"`);
-    expect(inRoom).not.toContain("recipient_agent_id");
+    // The list also leaves out a deleted room, so the line says what to do if it is gone.
+    expect(inRoom).toContain(`— reply into this room with ekho_send using room_id="${room}" (your reply goes to every member); only if that fails with "room not found", the room is gone: use recipient_agent_id="agent_jarvis" and no conversation_id:`);
     expect(p).not.toContain("Room display label (");
     expect(direct).toContain('recipient_agent_id="agent_jarvis", conversation_id="room_planning"');
   });
