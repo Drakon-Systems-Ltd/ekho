@@ -904,7 +904,7 @@ export interface DeferredStash {
   /** Derived, read-only view for the logs and the dead-letter sink. */
   messages: InboxMessage[];
   firstDeferredAtMs: number;
-  /** The stashing poll's room row, in memory only; without one the turn is framed as direct. */
+  /** The stashing poll's room row, in memory only; without one the id alone decides the framing. */
   room?: { id: string; name: string };
 }
 
@@ -1653,6 +1653,11 @@ function addressingNote(m: InboxMessage, selfAgentId: string | undefined, names:
 export const isPlainConversationId = (id: unknown): id is string =>
   typeof id === "string" && /^[A-Za-z0-9._:-]{1,200}$/.test(id) && !looksLikeThreadRef(id);
 
+/** The form the relay mints room ids in. Only that exact form: an agent may name a direct
+ *  thread "room_planning", and that one stays direct (#243). */
+export const isRoomConversationId = (id: unknown): boolean =>
+  typeof id === "string" && /^room_[0-9a-f]{32}$/.test(id);
+
 /** Marks a reference that stands in for an id that is not plain: marker, 8 hex digits of the
  *  id's SHA-256, a dot, the id in base64url. Any process, and the Hermes plugin, reads it. */
 const THREAD_REF_MARKER = "ekho-ref1.";
@@ -1956,6 +1961,8 @@ export function buildPrompt(
   // Rooms this agent is a member of (conversation_id -> room name), so a room
   // message's reply is framed as going to the whole room, not a 1:1 thread.
   // The id alone decides the room framing; the name is only a display label.
+  // A room can be missing here (a reload hand-off does not carry the list), so a
+  // relay-minted room id is framed as a room with or without a row (#243).
   const roomLabels = new Map<string, string>();
   for (const room of batch.rooms ?? []) {
     if (typeof room?.id === "string" && room.id) roomLabels.set(room.id, roomLabel(room.name));
@@ -2027,7 +2034,7 @@ export function buildPrompt(
     // The room line is a fixed template carrying the id only. The room name is
     // chosen by whoever opened the room, so it never goes into the instruction:
     // it is shown on its own indented line, inside the per-turn fence.
-    const isRoom = roomLabels.has(m.conversation_id);
+    const isRoom = roomLabels.has(m.conversation_id) || isRoomConversationId(m.conversation_id);
     // Only a plain id is written there; any other is named by its reference.
     const ref = threadRef(m.conversation_id);
     const replyVia = !ref && !isPlainConversationId(m.conversation_id)

@@ -119,3 +119,17 @@ def test_send_resolves_a_reference_and_echoes_what_it_was_given(relay_env, monke
     for to in ({"recipient_agent_id": "agent_b", "conversation_id": "ekho-ref1.8b410e2c.b3Bz"}, {"room_id": "ekho-ref1.8b410e2c.b3Bz"}):
         out = json.loads(plugin._handle_ekho_send({**to, "message": "reply"}))
         assert "not an exact reply reference" in out["error"] and conn.client.sent is None
+
+
+def test_send_refuses_a_room_conversation_without_room_id(relay_env, monkeypatch):
+    """#243: refused here, before anything is uploaded or sent, not by the relay."""
+    room, conn = "room_" + "0a" * 16, _FakeConn()
+    monkeypatch.setattr(plugin, "ensure_connected", lambda config: conn)
+    for to in ({"recipient_agent_id": "agent_b"}, {"recipient_agent_id": "broadcast"}, {"recipient_agent_id": "agent_b", "room_id": " "}, {}):
+        out = json.loads(plugin._handle_ekho_send({**to, "conversation_id": room, "message": "reply"}))
+        assert f'use room_id="{room}"' in out["error"] and conn.client.sent is None
+    plugin._handle_ekho_send({"room_id": room, "conversation_id": room, "recipient_agent_id": "agent_b", "message": "reply"})
+    assert conn.client.sent["recipient"] == {"kind": "group", "id": room}
+    plugin._handle_ekho_send({"recipient_agent_id": "agent_b", "conversation_id": "room_planning", "message": "reply"})
+    assert conn.client.sent["recipient"] == {"kind": "agent", "id": "agent_b"}
+    assert conn.client.sent["conversation_id"] == "room_planning"

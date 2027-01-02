@@ -18,7 +18,7 @@ import {
   type EkhoPluginConfig
 } from "./connection.js";
 import { registerModelCallHooks } from "./model-call-hooks.js";
-import { boundedChildMessageIds, CHILD_MESSAGE_IDS_ENV, effectiveConversationBudget, getCachedInbox, normalizeTurnBudget, resolveThreadRef } from "./autoreply.js";
+import { boundedChildMessageIds, CHILD_MESSAGE_IDS_ENV, effectiveConversationBudget, getCachedInbox, isRoomConversationId, normalizeTurnBudget, resolveThreadRef } from "./autoreply.js";
 import { buildSendMetadata, resolveOriginSessionId } from "./origin.js";
 import { buildSignedSendFields } from "./verification.js";
 import { inboxMessageView } from "./inbox-trust.js";
@@ -157,6 +157,11 @@ async function executeEkhoSend(
   originSessionId?: string
 ) {
   const roomId = typeof room_id === "string" ? room_id.trim() : "";
+  // The relay refuses a peer or broadcast recipient under a room id. Refused here, not turned into
+  // a room post: the caller named one agent, and a room post reaches every member (#243).
+  if (!roomId && isRoomConversationId(conversation_id)) {
+    throw new Error(`conversation_id "${conversation_id}" is a room: use room_id="${conversation_id}" to post to every member, or omit conversation_id to message one agent (nothing was sent)`);
+  }
   if (!roomId && !recipient_agent_id) {
     throw new Error("provide recipient_agent_id (an agent id or 'broadcast') or room_id");
   }

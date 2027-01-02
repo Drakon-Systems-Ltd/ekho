@@ -3609,6 +3609,7 @@ def _r1_lines(prompt):
 @pytest.mark.parametrize("conv, rooms, floor_free, later, shown, absent", [
     ("room_42", [_R1_ROOM], True, 5.0, 'room_id="room_42"', "recipient_agent_id"),
     ("conv_7", [], True, 5.0, 'recipient_agent_id="agent_jarvis"', "room_id="),
+    ("room_" + "0a" * 16, [], True, 5.0, 'room_id="room_0a0a', "recipient_agent_id"),
     ("room_42", [_R1_ROOM], False, DEFERRED_RETRY_TTL_S + 30.0, 'room_id="room_42"', "recipient_agent_id"),
 ])
 def test_r1_deferred_message_on_empty_inbox_tick_keeps_its_line(conv, rooms, floor_free, later, shown, absent):
@@ -3623,6 +3624,15 @@ def test_r1_deferred_message_on_empty_inbox_tick_keeps_its_line(conv, rooms, flo
                            peer_turn_budget=25, spawn=lambda cmd, env: prompts.append(" ".join(cmd)))
     (line,) = _r1_lines(prompts[0])
     assert shown in line and absent not in line
+
+
+def test_room_missing_from_the_list_is_framed_with_room_id_and_other_ids_stay_direct():
+    room = "room_" + "0a" * 16
+    p = build_prompt([_r1_msg(room), _r1_msg("room_planning")], operator_trusted=False, rooms=[])
+    in_room, direct = _r1_lines(p)
+    assert f'using room_id="{room}"' in in_room and "recipient_agent_id" not in in_room
+    assert "Room display label (" not in p
+    assert 'recipient_agent_id="agent_jarvis", conversation_id="room_planning"' in direct
 
 
 def test_r1_later_merge_without_a_room_row_keeps_the_earlier_one():

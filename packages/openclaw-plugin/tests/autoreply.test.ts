@@ -2024,6 +2024,16 @@ describe("room row kept for deferred turns, plain ids on reply lines (#243 R1)",
     expect(line).not.toContain(absent);
   });
 
+  it("a room missing from the list is still framed with room_id, without a label; other ids stay direct", () => {
+    const room = `room_${"0a".repeat(16)}`;
+    const p = build([room, "room_planning"]);
+    const [inRoom, direct] = replyLines(p);
+    expect(inRoom).toContain(`using room_id="${room}"`);
+    expect(inRoom).not.toContain("recipient_agent_id");
+    expect(p).not.toContain("Room display label (");
+    expect(direct).toContain('recipient_agent_id="agent_jarvis", conversation_id="room_planning"');
+  });
+
   it("a later merge without a room row keeps the earlier one", () => {
     const s = createAutoReplyState();
     stashDeferred(s, "room_42", [msg("room_42")], {}, 0, undefined, undefined, false, { id: "room_42", name: "Ops" });
