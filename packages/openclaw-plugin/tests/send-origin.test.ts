@@ -132,3 +132,17 @@ it.each([
     await expect(send({ ...to, attachment_paths: ["none.txt"] })).rejects.toThrow("not an exact reply reference");
   expect(sentPayloads).toHaveLength(before);
 });
+
+it("ekho_send refuses a room conversation_id without room_id before anything is uploaded or sent (#243)", async () => {
+  const room = `room_${"0a".repeat(16)}`;
+  const tool = (await ekhoSendFactory())({});
+  const send = async (to: object) => (await tool.execute("call_1", { message: "hi", ...to })).details;
+  const before = sentPayloads.length;
+  for (const to of [{ recipient_agent_id: "agent_b" }, { recipient_agent_id: "broadcast" }, { recipient_agent_id: "agent_b", room_id: " " }, {}])
+    await expect(send({ ...to, conversation_id: room, attachment_paths: ["none.txt"] })).rejects.toThrow(`use room_id="${room}"`);
+  expect(sentPayloads).toHaveLength(before);
+  await send({ room_id: room, conversation_id: room, recipient_agent_id: "agent_b" });
+  expect(sentPayloads.at(-1)).toMatchObject({ conversation_id: room, recipient: { kind: "group", id: room } });
+  await send({ recipient_agent_id: "agent_b", conversation_id: "room_planning" });
+  expect(sentPayloads.at(-1)).toMatchObject({ conversation_id: "room_planning", recipient: { kind: "agent", id: "agent_b" } });
+});

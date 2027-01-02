@@ -1506,6 +1506,26 @@ describe("reload hand-off of held work (#111)", () => {
     expect(relay.notices).toEqual([]);
   });
 
+  // The hand-off carries the message, not the poll's room list, so the id alone has to frame it (#243).
+  it.each([
+    ["a room", `room_${"0a".repeat(16)}`, `reply into this room with ekho_send using room_id="room_${"0a".repeat(16)}"`, " conversation_id="],
+    ["a direct thread", "room_planning", 'recipient_agent_id="peer", conversation_id="room_planning"', "room_id="]
+  ])("%s keeps its reply line after the hand-off", async (_kind, conv, shown, absent) => {
+    relay.floorFree = () => false;
+    const rooms = absent === "room_id=" ? [] : [{ id: conv, name: "Ops" }];
+    serve([{ messages: [heldPeer("m1", { conversation_id: conv })], peer_autoreply: true, rooms }]);
+    const a = await startCopy();
+    await poll();
+    a.host.fire("gateway_stop", { reason: "plugin replacement" });
+    relay.floorFree = () => true;
+    await startCopy();
+    await poll(2);
+    expect(relay.prompts).toHaveLength(1);
+    const [line] = relay.prompts[0].split("\n").filter((l) => l.startsWith("• From"));
+    expect(line).toContain(shown);
+    expect(line).not.toContain(absent);
+  });
+
   it("a second reload before servicing carries the work on once; after delivery a reload finds nothing", async () => {
     serve([{ messages: [heldPeer("m1")], peer_autoreply: true }]);
     const a = await startCopy();

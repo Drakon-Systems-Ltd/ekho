@@ -20,7 +20,7 @@ import os
 from datetime import datetime, timezone
 
 from .attachments import download_inbox_attachments, upload_paths
-from .autoreply import get_cached_inbox, resolve_thread_ref
+from .autoreply import get_cached_inbox, is_room_conversation_id, resolve_thread_ref
 from .config import EkhoConfig
 from .connection import ensure_connected, start_autoreply_once
 from .credentials import load_or_create_identity
@@ -208,6 +208,15 @@ def _handle_ekho_send(args: dict, **kw) -> str:
     recipient = str(args.get("recipient_agent_id") or "").strip()
     room_id = str(args.get("room_id") or "").strip()
     message = args.get("message")
+    conversation_id = args.get("conversation_id") or None
+    # The relay refuses a peer or broadcast recipient under a room id. Refused here, not
+    # turned into a room post: the caller named one agent, and a room post
+    # reaches every member (#243).
+    if not room_id and is_room_conversation_id(conversation_id):
+        return _tool_error(
+            f'conversation_id "{conversation_id}" is a room id: use room_id="{conversation_id}" '
+            "to post to every member, or omit conversation_id to message one agent (nothing was sent)"
+        )
     if not recipient and not room_id:
         return _tool_error(
             "provide recipient_agent_id (an agent id or 'broadcast') or room_id"
@@ -219,7 +228,6 @@ def _handle_ekho_send(args: dict, **kw) -> str:
     if not config.has_relay:
         return _tool_error("EKHO_RELAY_URL is not configured")
 
-    conversation_id = args.get("conversation_id") or None
     attachment_paths = args.get("attachment_paths") or []
 
     try:

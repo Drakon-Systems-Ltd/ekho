@@ -2024,6 +2024,16 @@ describe("room row kept for deferred turns, plain ids on reply lines (#243 R1)",
     expect(line).not.toContain(absent);
   });
 
+  it("a room missing from the list is still framed with room_id, without a label; other ids stay direct", () => {
+    const room = `room_${"0a".repeat(16)}`;
+    const p = build([room, "room_planning"]);
+    const [inRoom, direct] = replyLines(p);
+    // The list also leaves out a deleted room, so the line says what to do if it is gone.
+    expect(inRoom).toContain(`— reply into this room with ekho_send using room_id="${room}" (your reply goes to every member); only if that fails with "room not found", the room is gone: use recipient_agent_id="agent_jarvis" and no conversation_id:`);
+    expect(p).not.toContain("Room display label (");
+    expect(direct).toContain('recipient_agent_id="agent_jarvis", conversation_id="room_planning"');
+  });
+
   it("a later merge without a room row keeps the earlier one", () => {
     const s = createAutoReplyState();
     stashDeferred(s, "room_42", [msg("room_42")], {}, 0, undefined, undefined, false, { id: "room_42", name: "Ops" });
